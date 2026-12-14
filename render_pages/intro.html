@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>简介</title>
+<link rel="stylesheet" href="/render/render.css">
+</head>
+<body>
+<div id="app"><div class="empty">加载中…</div></div>
+<script type="module">
+import { params, done, fail, headerBlock, fetchProjectBundle, escapeHtml }
+  from "/render/_common.js";
+
+async function main() {
+  const projectId = params().get("project");
+  if (!projectId) throw new Error("缺少 project 参数");
+  const { project, summary, prefs } = await fetchProjectBundle(projectId);
+
+  const note = (project.note || "").trim();
+  document.getElementById("app").innerHTML = `
+    ${headerBlock(project, summary, prefs)}
+    <div class="card">
+      <h2>项目备注</h2>
+      <div class="note-body">${note ? escapeHtml(note) : '<span class="muted">（无备注）</span>'}</div>
+    </div>`;
+  done();
+}
+
+main().catch((err) => fail(err && err.message));
+</script>
+</body>
+</html>

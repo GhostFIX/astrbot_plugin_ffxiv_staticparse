@@ -1,0 +1,231 @@
+/* FFXIVStaticParse 机器人出图页样式：固定宽度、浅底白卡，适配 QQ 内预览。 */
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: #eef0f4;
+  color: #1f2430;
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+#app {
+  width: 760px;
+  padding: 18px 18px 22px;
+}
+
+.card {
+  background: #ffffff;
+  border: 1px solid #e2e5ec;
+  border-radius: 10px;
+  padding: 14px 16px;
+  margin-bottom: 12px;
+}
+
+.card h2 {
+  margin: 0 0 10px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #2b3245;
+}
+
+.muted { color: #8a91a3; }
+.empty { color: #9aa1b0; padding: 12px 4px; text-align: center; }
+.error-box {
+  background: #fff1f0;
+  border: 1px solid #ffccc7;
+  color: #cf1322;
+  border-radius: 8px;
+  padding: 14px 16px;
+}
+
+/* 页头三行（与前端项目页同口径） */
+.rh-title {
+  font-size: 20px;
+  font-weight: 700;
+  color: #171c28;
+}
+.rh-title .day-one {
+  margin-left: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #5a6b9a;
+  background: #eef2fb;
+  border-radius: 6px;
+  padding: 2px 8px;
+  vertical-align: 2px;
+}
+.rh-meta { color: #4a5164; margin-top: 4px; }
+.rh-status { color: #333a4d; margin-top: 4px; }
+.rh-status .clear-span { color: #6b7bab; }
+
+/* 列表 / 表格 */
+.rows { display: flex; flex-direction: column; gap: 6px; }
+.row-line {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 8px;
+  background: #f7f8fb;
+  border-radius: 6px;
+}
+.row-line .grow { flex: 1; min-width: 0; }
+.row-line .dim { color: #8a91a3; white-space: nowrap; }
+
+table.grid {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+table.grid th, table.grid td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid #edf0f5;
+  vertical-align: top;
+}
+table.grid th {
+  color: #6a7186;
+  font-weight: 600;
+  white-space: nowrap;
+}
+table.grid tr:last-child td { border-bottom: none; }
+
+.badge {
+  display: inline-block;
+  font-size: 12px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: #eef2fb;
+  color: #4a5a8a;
+  margin-right: 4px;
+}
+.badge.kill { background: #f6ffed; color: #389e0d; }
+.badge.warn { background: #fffbe6; color: #ad6800; }
+
+.week-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #4a5164;
+  margin: 10px 0 6px;
+}
+
+.note-body { white-space: pre-wrap; color: #2b3245; }
+
+.stat-cards { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.stat-card {
+  flex: 1 1 120px;
+  background: #ffffff;
+  border: 1px solid #e2e5ec;
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.stat-card .k { font-size: 12px; color: #8a91a3; }
+.stat-card .v { font-size: 18px; font-weight: 700; color: #1f2430; margin-top: 2px; }
+.stat-card .s { font-size: 12px; color: #8a91a3; margin-top: 2px; }
+
+.chart-title { font-size: 13px; font-weight: 600; color: #4a5164; margin: 4px 0 6px; }
+.chart-meta { font-size: 12px; color: #8a91a3; margin-top: 4px; }
+.trend-legend { display: flex; gap: 14px; flex-wrap: wrap; margin: 4px 0 2px; color: #8a91a3; font-size: 11px; }
+.trend-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.trend-legend .lg-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+.trend-legend .lg-line { width: 16px; border-top: 2px solid; display: inline-block; }
+.trend-legend .lg-line.dashed { border-top-style: dashed; border-top-width: 1.6px; }
+
+.bar-row { display: flex; align-items: center; gap: 8px; margin: 4px 0; font-size: 12px; }
+.bar-row .name { width: 130px; text-align: right; color: #333a4d; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bar-row .track { flex: 1; background: #f0f2f7; border-radius: 4px; height: 14px; overflow: hidden; }
+.bar-row .fill { height: 100%; background: #5a7bd5; border-radius: 4px; }
+.bar-row .val { width: 110px; color: #6a7186; white-space: nowrap; }
+
+/* 进度散点图（charts.js progressScatterHTML）与阶段热力图（heatmapHTML）：
+   出图页不加载前端 app.css，这里移植所需的浅色主题样式（值与 app.css 对应）。 */
+.chart-wrap { width: 100%; }
+.chart { width: 100%; height: auto; display: block; }
+.chart line { stroke: #dfe3ea; }
+.chart text { fill: #8a91a3; }
+.legend { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 8px; font-size: 12px; color: #8a91a3; }
+.legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.legend-item i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.legend-item i.legend-line {
+  width: 18px; height: 0; border-radius: 0; background: none !important;
+  border-top: 3px solid #e8734a;
+}
+.legend-item i.legend-line.dashed { border-top: 2px dashed #6aa8e0; }
+
+/* 热力图 */
+.progress-heat-wrap { width: 100%; min-width: 0; max-width: 100%; overflow: hidden; }
+.progress-heat-body {
+  display: block; width: 100%; min-width: 0; max-width: 100%;
+  overflow: hidden; vertical-align: top;
+}
+.progress-heat-body .table-wrap {
+  width: 100%; max-width: 100%; min-width: 0;
+  overflow-x: auto; overflow-y: hidden;
+}
+.progress-heat { width: max-content; max-width: none; table-layout: fixed; border-spacing: 2px; font-size: 11px; }
+.progress-heat .heat-col-label { width: 44px; }
+.progress-heat .heat-col-cell { width: 18px; }
+.progress-heat th {
+  color: #8a91a3; font-weight: 600; padding: 0 0 3px; text-align: center; font-size: 11px;
+}
+.progress-heat th.rowlabel { text-align: left; padding: 0 6px 3px 0; white-space: nowrap; }
+.progress-heat thead th.meta {
+  position: relative; width: auto; min-width: 0; max-width: none;
+  height: 15px; padding: 0; font-size: 9px; line-height: 1.15;
+  font-variant-numeric: tabular-nums; overflow: visible;
+}
+.progress-heat .heat-head-value {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  display: block; white-space: nowrap; pointer-events: none;
+}
+.progress-heat thead th.meta.best { color: #1f2430; font-size: 10px; }
+.progress-heat tbody th.rowlabel {
+  padding: 0 6px 0 0; text-align: right; font-size: 11px; white-space: nowrap;
+}
+.progress-heat td { padding: 0; text-align: center; border-radius: 3px; }
+.progress-heat td.cell {
+  width: 100%; height: 18px; min-height: 18px; max-height: 18px;
+  line-height: 18px; box-sizing: border-box;
+  font-size: 10px; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.progress-heat td.cell.zero { background: transparent; color: #8a93a2; }
+.progress-heat th.rowlabel.kill,
+.progress-heat tr.heat-kill-row th.rowlabel { color: #389e0d; }
+.progress-heat td.cell.kill { color: #8a91a3; }
+.progress-heat td.cell.kill.got { color: #1f2430; font-weight: 700; }
+.progress-heat td.cell.kill.zero { color: #8a93a2; }
+
+/* 底部 x 轴：1:1 首列 + 每 7 列一个 MM-DD；压缩模式“第N周”旋转 90°。 */
+.progress-heat tfoot td.x-label {
+  position: relative; height: 14px; padding: 0; overflow: visible;
+  font-size: 10px; color: #8a91a3; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.progress-heat tfoot td.x-label .x-label-text {
+  position: absolute; left: 50%; top: 50%;
+  transform: translate(-50%, -50%); white-space: nowrap;
+}
+.progress-heat tfoot td.x-label.week { height: 46px; }
+.progress-heat tfoot td.x-label.week .x-label-text {
+  font-size: 10px; transform: translate(-50%, -50%) rotate(-90deg);
+}
+.progress-heat tfoot td.x-label.rot { height: 26px; }
+.progress-heat tfoot td.x-label.rot .x-label-text {
+  transform: translate(-50%, -50%) rotate(-30deg);
+}
+.progress-heat-wrap .heat-axis-caption {
+  margin-top: 4px; text-align: center; font-size: 10px; color: #8a91a3;
+}
+.progress-heat-wrap .heat-legend-scale { display: inline-flex; align-items: center; gap: 2px; }
+.progress-heat-wrap .heat-swatch {
+  display: inline-block; width: 16px; height: 16px; line-height: 16px;
+  border-radius: 3px; text-align: center; font-size: 9px; color: #1f2430;
+  font-variant-numeric: tabular-nums;
+}
+.progress-heat-wrap .heat-swatch.zero { color: #8a93a2; box-shadow: inset 0 0 0 1px #e2e5ec; }
+.kill-legend { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: #8a91a3; }
+.kill-legend i { width: 10px; height: 10px; border-radius: 3px; background: #389e0d; display: inline-block; }
+.heat-legend { display: flex; align-items: center; gap: 6px; margin-top: 10px; flex-wrap: wrap; }

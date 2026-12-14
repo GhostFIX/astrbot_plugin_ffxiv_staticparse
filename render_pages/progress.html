@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>进度</title>
+<link rel="stylesheet" href="/render/render.css">
+</head>
+<body>
+<div id="app"><div class="empty">加载中…</div></div>
+<script type="module">
+import { params, done, fail, headerBlock, fetchProjectBundle, fetchJSON, escapeHtml }
+  from "/render/_common.js";
+import { progressScatterHTML, heatmapHTML } from "/static/js/charts.js";
+import { fmtDateFull } from "/static/js/ui.js";
+
+const RANGE_DAYS = { "all": null, "week": 7, "2weeks": 14, "30d": 30 };
+const RANGE_LABEL = { "all": "全部", "week": "最近一周", "2weeks": "最近两周", "30d": "30天" };
+
+async function fetchAllFights(projectId) {
+  const rows = [];
+  let offset = 0;
+  for (let page = 0; page < 20; page += 1) {
+    const list = await fetchJSON(`/projects/${projectId}/fights?limit=500&offset=${offset}`);
+    const arr = Array.isArray(list) ? list : [];
+    rows.push(...arr);
+    if (arr.length < 500) break;
+    offset += arr.length;
+  }
+  return rows.filter((f) => f && Number.isFinite(Number(f.start_at)))
+    .sort((a, b) => Number(a.start_at) - Number(b.start_at));
+}
+
+function filterByRange(fights, range) {
+  const days = RANGE_DAYS[range] || null;
+  if (!days) return fights.slice();
+  const latest = fights.reduce((max, f) => Math.max(max, Number(f.start_at)), 0);
+  if (!latest) return [];
+  const cutoff = new Date(latest).setHours(0, 0, 0, 0) - (days - 1) * 24 * 60 * 60 * 1000;
+  return fights.filter((f) => Number(f.start_at) >= cutoff);
+}
+
+async function main() {
+  const q = params();
+  const projectId = q.get("project");
+  if (!projectId) throw new Error("缺少 project 参数");
+  const range = q.get("range") || "all";
+  const [{ project, summary, prefs }, phasePayload, allFights] = await Promise.all([
+    fetchProjectBundle(projectId),
+    fetchJSON(`/projects/${projectId}/phases`).catch(() => null),
+    fetchAllFights(projectId),
+  ]);
+  const phaseLabels = phasePayload && Array.isArray(phasePayload.phases) ? phasePayload.phases : [];
+  const phaseCount = Math.max(0, Number(phasePayload && phasePayload.phase_count) || phaseLabels.length);
+  const filtered = filterByRange(allFights, range);
+
+  const kills = filtered.filter((f) => f.is_kill).length;
+  const best = filtered.reduce((max, f) => {
+    const v = f.total_progress;
+    return v != null && Number.isFinite(Number(v)) ? Math.max(max, Number(v)) : max;
+  }, 0);
+  const meta = filtered.length
+    ? `${fmtDateFull(filtered[0].start_at)} – ${fmtDateFull(filtered[filtered.length - 1].start_at)} · ${filtered.length} 把 · ${kills} 击杀 · 最远 ${best ? Math.round(best) + "%" : "—"}`
+    : "";
+
+  document.getElementById("app").innerHTML = `
+    ${headerBlock(project, summary, prefs)}
+    <div class="card">
+      <h2>进度 · ${escapeHtml(RANGE_LABEL[range] || range)}</h2>
+      ${filtered.length ? progressScatterHTML(filtered, { mode: "total", emptyHint: "没有可绘制的总进度" })
+        : `<div class="empty">${range === "all" ? "还没有导入日志" : "该时间范围内没有战斗记录"}</div>`}
+      ${meta ? `<div class="chart-meta">${escapeHtml(meta)}</div>` : ""}
+    </div>
+    <div class="card">
+      <h2>阶段热力图</h2>
+      ${filtered.length ? heatmapHTML(filtered, { phases: phaseLabels, phaseCount })
+        : `<div class="empty">${range === "all" ? "还没有导入日志" : "该时间范围内没有战斗记录"}</div>`}
+    </div>`;
+  done();
+}
+
+main().catch((err) => fail(err && err.message));
+</script>
+</body>
+</html>

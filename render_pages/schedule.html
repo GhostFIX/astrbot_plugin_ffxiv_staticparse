@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>排班</title>
+<link rel="stylesheet" href="/render/render.css">
+</head>
+<body>
+<div id="app"><div class="empty">加载中…</div></div>
+<script type="module">
+import { params, done, fail, headerBlock, fetchProjectBundle, fetchJSON, escapeHtml }
+  from "/render/_common.js";
+import { fmtTime, weekdayName } from "/static/js/ui.js";
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function mondayOf(date) {
+  const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  const shift = (d.getDay() + 6) % 7; // 周一为一周开始
+  return new Date(d.getTime() - shift * DAY_MS);
+}
+
+function isoDay(ms) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/** 名单：已确认用实到，否则用应到；都没有就空。 */
+function namesOf(detail) {
+  const roster = detail.roster || [];
+  const byAssignment = new Map();
+  for (const item of roster) {
+    if (item.assignment_id != null) byAssignment.set(Number(item.assignment_id), item);
+  }
+  const pick = (ids) => (ids || [])
+    .map((aid) => byAssignment.get(Number(aid)))
+    .filter(Boolean)
+    .map((item) => `${item.name}${item.job_short ? "·" + item.job_short : ""}${item.position ? " " + item.position : ""}`);
+  const actual = pick(detail.actual_assignments);
+  const expected = pick(detail.expected_assignments);
+  return { actual, expected };
+}
+
+async function loadWeek(projectId, startMs, endMs) {
+  const occs = await fetchJSON(
+    `/projects/${projectId}/occurrences?start=${startMs}&end=${endMs}`);
+  const list = (Array.isArray(occs) ? occs : []).filter((o) => o.kind !== "canceled");
+  const details = await Promise.all(list.map((o) => fetchJSON(`/occurrences/${o.id}`)));
+  return list.map((occ, index) => ({ occ, detail: details[index] }));
+}
+
+async function main() {
+  const projectId = params().get("project");
+  if (!projectId) throw new Error("缺少 project 参数");
+  const [{ project, summary, prefs }] = await Promise.all([fetchProjectBundle(projectId)]);
+
+  const now = new Date();
+  const thisMonday = mondayOf(now);
+  const nextMonday = new Date(thisMonday.getTime() + 7 * DAY_MS);
+  const afterNext = new Date(nextMonday.getTime() + 7 * DAY_MS);
+
+  const [thisWeek, nextWeek] = await Promise.all([
+    loadWeek(projectId, thisMonday.getTime(), nextMonday.getTime()),
+    loadWeek(projectId, nextMonday.getTime(), afterNext.getTime()),
+  ]);
+
+  function weekHTML(title, rows) {
+    if (!rows.length) {
+      return `<div class="week-title">${escapeHtml(title)}</div><div class="empty">该周没有排班</div>`;
+    }
+    const body = rows.map(({ occ, detail }) => {
+      const { actual, expected } = namesOf(detail);
+      const list = actual.length ? actual : expected;
+      const isActual = actual.length > 0;
+      return `<tr>
+        <td style="white-space:nowrap"><b>${escapeHtml(weekdayName(occ.occ_date))}</b><br><span class="muted">${escapeHtml(occ.occ_date)}</span></td>
+        <td style="white-space:nowrap">${escapeHtml(fmtTime(occ.start_at))}–${escapeHtml(fmtTime(occ.end_at))}
+          ${occ.note ? `<br><span class="muted">${escapeHtml(occ.note)}</span>` : ""}</td>
+        <td>${list.length
+          ? list.map((n) => `<span class="badge${isActual ? " kill" : ""}">${escapeHtml(n)}</span>`).join("")
+          : '<span class="muted">（名单未生成）</span>'}
+        </td>
+      </tr>`;
+    }).join("");
+    return `<div class="week-title">${escapeHtml(title)}</div>
+      <table class="grid"><tr><th>日期</th><th>时间</th><th>人员</th></tr>${body}</table>`;
+  }
+
+  document.getElementById("app").innerHTML = `
+    ${headerBlock(project, summary, prefs)}
+    <div class="card">
+      <h2>排班</h2>
+      ${weekHTML("本周", thisWeek)}
+      ${weekHTML("下周", nextWeek)}
+    </div>`;
+  done();
+}
+
+main().catch((err) => fail(err && err.message));
+</script>
+</body>
+</html>

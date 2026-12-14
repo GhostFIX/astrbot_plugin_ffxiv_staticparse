@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>帮助</title>
+<link rel="stylesheet" href="/render/render.css">
+</head>
+<body>
+<div id="app"></div>
+<script type="module">
+import { done, escapeHtml } from "/render/_common.js";
+
+const READ_COMMANDS = [
+  ["FF14固定队帮助", "", "展示所有命令的使用方法（本条）"],
+  ["FF14固定队简介", "[项目id]", "项目名、DAY1 数据、项目备注（图片）；自定义超链接单独发一条"],
+  ["FF14固定队近况", "[项目id]", "项目概况三行、最近 5 次上班、最近 14 天进度与热力图"],
+  ["FF14固定队DPS", "<身份/位置> [口径] [分P] [项目id]", "个人趋势、中位 DPS 与团队占比"],
+  ["FF14固定队排班", "[项目id]", "本周与下周排班（图片含人员名单，文字版仅时间）"],
+  ["FF14固定队进度", "[时间范围] [项目id]", "进度散点与热力图（时间范围：全部/最近一周/最近两周/30天）"],
+];
+const ADMIN_COMMANDS = [
+  ["FF14固定队绑定", "<项目id>", "为当前群绑定默认项目；此后省略项目 id 的命令都用它"],
+  ["FF14固定队解绑", "", "解除当前群的默认项目绑定"],
+  ["FF14固定队同步", "[数量] [项目id]", "等同前端「从最新补缺」；缺省补齐全部缺口，自定义数量时会提示剩余缺口"],
+  ["FF14固定队上传", "<fflogs链接> [项目id]", "导入单条 FFLogs 报告链接"],
+];
+
+function row([name, args, desc], admin) {
+  return `<div class="row-line">
+    <div class="grow"><b>${escapeHtml(name)}</b>
+      ${args ? ` <span class="muted">${escapeHtml(args)}</span>` : ""}
+      <div class="muted" style="font-size:12px">${escapeHtml(desc)}</div>
+    </div>
+    ${admin ? `<span class="badge warn">管理员</span>` : ""}
+  </div>`;
+}
+
+document.getElementById("app").innerHTML = `
+  <div class="card">
+    <h2>命令一览</h2>
+    <div class="rows">${READ_COMMANDS.map((c) => row(c, false)).join("")}</div>
+  </div>
+  <div class="card">
+    <h2>管理员命令</h2>
+    <div class="rows">${ADMIN_COMMANDS.map((c) => row(c, true)).join("")}</div>
+  </div>
+  <div class="card">
+    <h2>说明</h2>
+    <div class="muted" style="font-size:12px">
+      · 项目 id 是 8 位随机 ID（形如 K7Q2-MX4T），在项目页可复制；省略时用本群绑定的项目。<br>
+      · DPS 身份两种写法：完整「角色名@服务器@位置@职业名」，或位置「MT/ST/D1/D2/D3/D4/H1/H2」。<br>
+      · 分 P 缺省为最远且有数据的阶段；口径缺省 ndps，可选 rdps/adps/活跃率。
+    </div>
+  </div>`;
+done();
+</script>
+</body>
+</html>

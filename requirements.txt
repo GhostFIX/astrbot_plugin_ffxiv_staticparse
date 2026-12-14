@@ -1,0 +1,10 @@
+fastapi>=0.110,<1.0
+uvicorn[standard]>=0.29,<1.0
+sqlalchemy>=2.0,<3.0
+httpx>=0.27,<1.0
+apscheduler>=3.10,<4.0
+pydantic>=2.0,<3.0
+playwright>=1.40
+# 安装后还需执行一次（Chromium 浏览器，约 150MB）：
+#   playwright install chromium
+# 聊天图片渲染依赖它；未安装时帮助/简介/近况/排班会自动降级为文字。

@@ -1,0 +1,32 @@
+{
+  "fflogs_host": {
+    "type": "string",
+    "description": "FFLogs 站点",
+    "hint": "填 cn（国服，cn.fflogs.com）或 global（国际服，www.fflogs.com）。",
+    "default": "cn"
+  },
+  "fflogs_client_id": {
+    "type": "string",
+    "description": "FFLogs Client ID",
+    "hint": "在 https://www.fflogs.com/api/clients/ 申请；也可之后在网页端「系统设置」里填写。",
+    "default": ""
+  },
+  "fflogs_client_secret": {
+    "type": "string",
+    "description": "FFLogs Client Secret",
+    "hint": "与 Client ID 同页获取；只会保存在本机数据库，不会外传。",
+    "default": ""
+  },
+  "watch_interval_minutes": {
+    "type": "int",
+    "description": "日志监控轮询间隔（分钟）",
+    "hint": "监控 FFLogs 用户最新报告并提示导入；0 = 关闭。",
+    "default": 10
+  },
+  "sync_notify": {
+    "type": "bool",
+    "description": "同步完成后主动通知",
+    "hint": "群里的「FF14固定队同步」命令执行完成后，向该群推送补拉结果。",
+    "default": true
+  }
+}

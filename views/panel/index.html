@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FFXIV固定队工具</title>
+<link rel="stylesheet" href="./app.css">
+<script defer src="./vendor/html2canvas.min.js"></script>
+<script defer src="./vendor/jspdf.umd.min.js"></script>
+<script defer src="./vendor/jszip.min.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" id="brand">FFXIV<span>固定队工具</span></a>
+  <div class="top-actions">
+    <span id="app-version" class="badge hidden"></span>
+    <span id="api-points" class="badge hidden" title="FFLogs API 本小时剩余点数"></span>
+    <div id="jobs-wrap" class="jobs-wrap hidden">
+      <button id="jobs-chip" type="button" class="badge jobs-chip" title="当前后台任务" aria-haspopup="true" aria-expanded="false"></button>
+      <div id="jobs-menu" class="job-menu hidden" role="menu"></div>
+    </div>
+    <span id="who" class="mode-label hidden"></span>
+    <button id="settings-btn" class="btn ghost sm hidden">设置</button>
+  </div>
+</header>
+<main id="app" class="container"></main>
+<div id="modal-root"></div>
+<div id="toast" class="toast hidden"></div>
+<script type="module" src="./js/app.js"></script>
+</body>
+</html>

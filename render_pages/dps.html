@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>DPS</title>
+<link rel="stylesheet" href="/render/render.css">
+</head>
+<body>
+<div id="app"><div class="empty">加载中…</div></div>
+<script type="module">
+import { params, done, fail, fetchJSON, escapeHtml } from "/render/_common.js";
+import { fmtDate, fmtMinSec } from "/static/js/ui.js";
+
+function median(values) {
+  const arr = values.filter((v) => v != null).slice().sort((a, b) => a - b);
+  if (!arr.length) return null;
+  const mid = Math.floor(arr.length / 2);
+  return arr.length % 2 ? arr[mid] : (arr[mid - 1] + arr[mid]) / 2;
+}
+
+function rollingMedian(values, size = 7) {
+  const half = Math.floor(size / 2);
+  return values.map((_, index) => {
+    const slice = values.slice(Math.max(0, index - half), Math.min(values.length, index + half + 1))
+      .filter((v) => v != null);
+    return slice.length ? median(slice) : null;
+  });
+}
+
+function theilSen(values) {
+  const points = values.map((v, i) => ({ i, v })).filter((p) => p.v != null);
+  if (points.length < 2) return values.map(() => null);
+  const slopes = [];
+  for (let a = 0; a < points.length; a += 1) {
+    for (let b = a + 1; b < points.length; b += 1) {
+      slopes.push((points[b].v - points[a].v) / (points[b].i - points[a].i));
+    }
+  }
+  const slope = median(slopes);
+  const intercept = median(points.map((p) => p.v - slope * p.i));
+  return values.map((v, i) => (v == null ? null : intercept + slope * i));
+}
+
+function pathFor(values, x, y) {
+  let d = "";
+  let pen = false;
+  values.forEach((value, index) => {
+    if (value == null) { pen = false; return; }
+    d += `${pen ? "L" : "M"}${x(index).toFixed(1)},${y(value).toFixed(1)}`;
+    pen = true;
+  });
+  return d;
+}
+
+// 与前端 DPS 页「个人趋势」一致：散点（击杀/未过本）+ 7 把移动中位 + Theil–Sen 趋势。
+function trendSVG(pulls, identityKey, metricLabel, metric) {
+  const values = pulls.map((pull) => {
+    const value = pull.values ? pull.values[identityKey] : null;
+    return value == null || !Number.isFinite(Number(value)) ? null : Number(value);
+  });
+  const nums = values.filter((v) => v != null);
+  if (!nums.length) return '<div class="empty">该身份在当前阶段没有缓存数据</div>';
+
+  const W = 700, H = 210, padL = 56, padR = 14, padT = 16, padB = 30;
+  const pw = W - padL - padR, ph = H - padT - padB;
+  const maxV = Math.max(...nums), minV = Math.min(...nums);
+  const pad = Math.max(1, (maxV - minV) * 0.15);
+  const hi = maxV + pad;
+  const lo = Math.max(0, minV - pad);
+  const x = (i) => padL + (pulls.length <= 1 ? pw / 2 : (i / (pulls.length - 1)) * pw);
+  const y = (v) => padT + (1 - (v - lo) / (hi - lo || 1)) * ph;
+  const fmtTick = (v) => metric === "active"
+    ? `${v.toFixed(0)}%`
+    : (v >= 1000 ? `${(v / 1000).toFixed(1)}k` : v.toFixed(0));
+
+  const parts = [];
+  for (let i = 0; i <= 4; i += 1) {
+    const v = lo + ((hi - lo) * i) / 4;
+    const yy = y(v);
+    parts.push(`<line x1="${padL}" y1="${yy.toFixed(1)}" x2="${padL + pw}" y2="${yy.toFixed(1)}" stroke="#edf0f5"/>`);
+    parts.push(`<text x="${padL - 6}" y="${(yy + 3).toFixed(1)}" text-anchor="end" font-size="10" fill="#8a91a3">${fmtTick(v)}</text>`);
+  }
+  const step = Math.max(1, Math.ceil((pulls.length - 1) / 5));
+  for (let i = 0; i < pulls.length; i += step) {
+    parts.push(`<text x="${x(i).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10" fill="#8a91a3">${escapeHtml(fmtDate(pulls[i].date))}</text>`);
+  }
+  const moving = rollingMedian(values);
+  parts.push(`<path d="${pathFor(moving, x, y)}" fill="none" stroke="#e86a1a" stroke-width="2"/>`);
+  const trend = theilSen(values);
+  parts.push(`<path d="${pathFor(trend, x, y)}" fill="none" stroke="#a855f7" stroke-width="1.6" stroke-dasharray="7 5" opacity=".95"/>`);
+  values.forEach((value, index) => {
+    if (value == null) return;
+    const kill = pulls[index].is_kill;
+    parts.push(`<circle cx="${x(index).toFixed(1)}" cy="${y(value).toFixed(1)}" r="2.6"
+      fill="${kill ? "#10a37f" : "#c98a2e"}" opacity=".85"><title>${escapeHtml(fmtDate(pulls[index].date))} · ${value.toFixed(1)}${kill ? " · 击杀" : ""}</title></circle>`);
+  });
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;display:block">${parts.join("")}</svg>
+  <div class="trend-legend">
+    <span><i class="lg-dot" style="background:#10a37f"></i>击杀</span>
+    <span><i class="lg-dot" style="background:#c98a2e"></i>未过本</span>
+    <span><i class="lg-line" style="border-color:#e86a1a"></i>7 把移动中位</span>
+    <span><i class="lg-line dashed" style="border-color:#a855f7"></i>Theil–Sen 趋势</span>
+  </div>
+  <div class="chart-meta">${escapeHtml(metricLabel)} · 绿点 = 击杀 · ${nums.length}/${pulls.length} 场有数据</div>`;
+}
+
+async function main() {
+  const q = params();
+  const projectId = q.get("project");
+  if (!projectId) throw new Error("缺少 project 参数");
+  const phase = q.get("phase") || "";
+  const metric = q.get("metric") || "ndps";
+  const identity = q.get("identity") || "";
+  const qs = new URLSearchParams({ metric });
+  if (phase) qs.set("phase", phase);
+  if (identity) qs.set("identity", identity);
+  const data = await fetchJSON(`/projects/${projectId}/dps?${qs.toString()}`);
+
+  const selected = (data.players || []).find((p) => p.key === data.identity) || null;
+  const titleName = selected
+    ? `${selected.name}（${selected.job || "?"}${selected.position ? " · " + selected.position : ""}）`
+    : "未指定身份";
+  const fmtVal = (v) => v == null ? "—" : (metric === "active" ? `${Number(v).toFixed(1)}%` : Number(v).toFixed(1));
+
+  // 只展示本人数据：中位 / 占团队 / 最佳 / 最近，四张卡片填满顶栏。
+  const pulls = data.pulls || [];
+  const samples = [];
+  pulls.forEach((pull) => {
+    const value = pull.values ? pull.values[data.identity] : null;
+    if (value == null || !Number.isFinite(Number(value))) return;
+    samples.push({ value: Number(value), date: pull.date, kill: pull.is_kill });
+  });
+  const best = samples.length ? samples.reduce((a, b) => (b.value > a.value ? b : a)) : null;
+  const last = samples.length ? samples[samples.length - 1] : null;
+  const shareText = selected && selected.share != null ? `${selected.share.toFixed(1)}%` : "—";
+  const shareSub = metric === "active"
+    ? "个人中位 ÷ 团队个人中位"
+    : "个人中位 ÷ 团队中位团伤";
+  const cards = [
+    ["中位 " + (data.metric_label || metric), selected ? fmtVal(selected.median) : "—",
+      `${samples.length} 场有数据 · ${data.phase_label || ("P" + data.phase)}`],
+    ["占团队", shareText, shareSub],
+    ["最佳", best ? fmtVal(best.value) : "—", best ? `${fmtDate(best.date)}${best.kill ? " · 击杀" : ""}` : "—"],
+    ["最近", last ? fmtVal(last.value) : "—", last ? `${fmtDate(last.date)}${last.kill ? " · 击杀" : ""}` : "—"],
+  ];
+
+  document.getElementById("app").innerHTML = `
+    <div class="card">
+      <h2>${escapeHtml(data.project_name || "项目")} · ${escapeHtml(data.phase_label || ("P" + data.phase))} · ${escapeHtml(titleName)}</h2>
+      <div class="stat-cards">${cards.map(([k, v, s]) => `
+        <div class="stat-card"><div class="k">${escapeHtml(k)}</div><div class="v">${escapeHtml(v)}</div><div class="s">${escapeHtml(s || "")}</div></div>`).join("")}
+      </div>
+      <div class="chart-title">个人趋势（${escapeHtml(data.metric_label || metric)}）</div>
+      ${trendSVG(pulls, data.identity, data.metric_label || metric, metric)}
+    </div>`;
+  done();
+}
+
+main().catch((err) => fail(err && err.message));
+</script>
+</body>
+</html>

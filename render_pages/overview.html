@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>近况</title>
+<link rel="stylesheet" href="/render/render.css">
+</head>
+<body>
+<div id="app"><div class="empty">加载中…</div></div>
+<script type="module">
+import { params, done, fail, headerBlock, fetchProjectBundle, fetchJSON, escapeHtml }
+  from "/render/_common.js";
+import { progressScatterHTML, heatmapHTML } from "/static/js/charts.js";
+import { fmtDateFull, fmtTime, fmtDur } from "/static/js/ui.js";
+
+const CHART_DAYS = 14;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+async function fetchRecentFights(projectId) {
+  const rows = [];
+  let offset = 0;
+  for (let page = 0; page < 4; page += 1) {
+    const list = await fetchJSON(
+      `/projects/${projectId}/fights?limit=500&offset=${offset}&recent_days=${CHART_DAYS}`);
+    const arr = Array.isArray(list) ? list : ((list && list.items) || []);
+    rows.push(...arr);
+    if (arr.length < 500) break;
+    offset += arr.length;
+  }
+  const seen = new Set();
+  const valid = rows.filter((f) => f && Number.isFinite(Number(f.start_at)))
+    .filter((f) => {
+      const key = String(f.id ?? `${f.start_at}:${f.fight_id}`);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  const latest = valid.reduce((max, f) => Math.max(max, Number(f.start_at)), 0);
+  const cutoff = latest ? new Date(latest).setHours(0, 0, 0, 0) - (CHART_DAYS - 1) * DAY_MS : 0;
+  return valid.filter((f) => Number(f.start_at) >= cutoff)
+    .sort((a, b) => Number(a.start_at) - Number(b.start_at));
+}
+
+async function main() {
+  const projectId = params().get("project");
+  if (!projectId) throw new Error("缺少 project 参数");
+  const [{ project, summary, prefs }, sessions, phasePayload, fights] = await Promise.all([
+    fetchProjectBundle(projectId),
+    fetchJSON(`/projects/${projectId}/sessions?page=1&page_size=5`),
+    fetchJSON(`/projects/${projectId}/phases`).catch(() => null),
+    fetchRecentFights(projectId),
+  ]);
+  const sessionList = Array.isArray(sessions) ? sessions : ((sessions && sessions.items) || []);
+  const phaseLabels = phasePayload && Array.isArray(phasePayload.phases) ? phasePayload.phases : [];
+  const phaseCount = Math.max(0, Number(phasePayload && phasePayload.phase_count) || phaseLabels.length);
+
+  const sessionRows = sessionList.map((s) => `
+    <div class="row-line">
+      <div class="grow"><b>${escapeHtml(fmtDateFull(s.start_at))}</b>
+        <span class="muted">${escapeHtml(fmtTime(s.start_at))}–${escapeHtml(fmtTime(s.end_at))}
+        · ${escapeHtml(fmtDur(s.end_at - s.start_at))}</span>
+        <div class="muted" style="font-size:12px">${escapeHtml(s.kind_label || s.kind)}</div>
+      </div>
+      <div class="dim">${s.fight_count} 把 · ${s.kill_count} 击杀${s.cover_label ? ` · ${escapeHtml(s.cover_label)}` : ""}</div>
+    </div>`).join("");
+
+  const kills = fights.filter((f) => f.is_kill).length;
+  const days = new Set(fights.map((f) => new Date(f.start_at).toDateString())).size;
+  const fightMeta = fights.length
+    ? `${fmtDateFull(fights[0].start_at)} – ${fmtDateFull(fights[fights.length - 1].start_at)} · ${fights.length} 把 · ${kills} 击杀`
+    : "";
+  const heatMeta = fights.length ? `${fights.length} 把 · ${kills} 击杀 · ${days} 个战斗日 · 停留把数（不含击杀）` : "";
+
+  document.getElementById("app").innerHTML = `
+    ${headerBlock(project, summary, prefs)}
+    <div class="card">
+      <h2>最近 5 次上班</h2>
+      ${sessionRows ? `<div class="rows">${sessionRows}</div>` : '<div class="empty">还没有上班记录</div>'}
+    </div>
+    <div class="card">
+      <h2>最近 14 天进度</h2>
+      ${fights.length ? progressScatterHTML(fights, { mode: "total", emptyHint: "没有可绘制的总进度" })
+        : '<div class="empty">最近两周没有战斗记录</div>'}
+      ${fightMeta ? `<div class="chart-meta">${escapeHtml(fightMeta)}</div>` : ""}
+    </div>
+    <div class="card">
+      <h2>最近 14 天热力图</h2>
+      ${fights.length ? heatmapHTML(fights, { phases: phaseLabels, phaseCount })
+        : '<div class="empty">最近两周没有战斗记录</div>'}
+      ${heatMeta ? `<div class="chart-meta">${escapeHtml(heatMeta)}</div>` : ""}
+    </div>`;
+  done();
+}
+
+main().catch((err) => fail(err && err.message));
+</script>
+</body>
+</html>
