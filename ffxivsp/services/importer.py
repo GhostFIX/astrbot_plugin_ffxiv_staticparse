@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from ..models import Fight, FightParticipant, Project, Report, now_ms
 from .clear_snapshot import refresh_clear_snapshot
 from .coverage import refresh_fight_covers
-from .encounters import pick_encounter
+from .encounters import apply_encounter_restriction, pick_encounter
 from .fflogs import FflogsClient
 from .jobs import job_role
 from .matcher import Matcher
@@ -56,22 +56,11 @@ def import_report(db: Session, project: Project, host: str, code: str, client: F
     report.visibility = payload.visibility or report.visibility
     report.zone_name = payload.zone_name or report.zone_name
 
-    # 0.2.1：副本限制（prefs.encounter_id）在战斗级生效。此前只决定「要不要
-    # 导入整份报告」，混合副本报告（龙诗+绝妖星同 report）会把其他副本战斗
-    # 一起导入，进度/DPS 被污染。非所选副本战斗软删除（is_trash=1）：读数都
-    # 过滤 trash，取消限制后重新导入同一份报告即可恢复。
-    from .prefs import get_encounter_id
-    pref_encounter_id = get_encounter_id(db, project.id)
-
+    # 0.2.1：战斗始终全量入库；副本限制（prefs.encounter_id）只影响显示范围，
+    # 由 apply_encounter_restriction 在保存设置时库内调整（切换副本不耗 FFLogs
+    # 点数，切回来立即恢复，不需要重新导入）。
     # 0.1.8 副本：取第一个非 trash 战斗的 encounterID/name；多副本取出现最多者。
-    # 设置了副本限制时按过滤后的战斗取，报告副本标签与统计口径一致。
-    scoped_fights = payload.fights
-    if pref_encounter_id is not None:
-        scoped = [f for f in payload.fights
-                  if int(f.get("encounterID") or 0) in (0, int(pref_encounter_id))]
-        if scoped:
-            scoped_fights = scoped
-    encounter_id, encounter_name = pick_encounter(scoped_fights)
+    encounter_id, encounter_name = pick_encounter(payload.fights)
     if encounter_id is not None:
         report.encounter_id = encounter_id
         report.encounter_name = encounter_name or report.encounter_name
@@ -97,9 +86,6 @@ def import_report(db: Session, project: Project, host: str, code: str, client: F
         fight_id = int(raw.get("id") or 0)
         if not fight_id:
             continue
-        blocked = (pref_encounter_id is not None
-                   and raw.get("encounterID") not in (None, 0)
-                   and int(raw["encounterID"]) != int(pref_encounter_id))
         start_rel = int(raw.get("startTime") or 0)
         end_rel = int(raw.get("endTime") or 0)
         start_at = base_time + start_rel if base_time else start_rel
@@ -107,8 +93,6 @@ def import_report(db: Session, project: Project, host: str, code: str, client: F
 
         fight = db.scalar(select(Fight).where(Fight.report_id == report.id, Fight.fight_id == fight_id))
         if not fight:
-            if blocked:
-                continue  # 非所选副本：不建行；取消限制后重导该报告即可纳入
             fight = Fight(report_id=report.id, project_id=project.id, fight_id=fight_id, created_at=now_ms())
             db.add(fight)
             new_fights += 1
@@ -119,7 +103,7 @@ def import_report(db: Session, project: Project, host: str, code: str, client: F
         fight.end_at = end_at
         fight.dur_ms = max(0, end_at - start_at)
         fight.is_kill = 1 if raw.get("kill") else 0
-        fight.is_trash = 1 if (raw.get("encounterID") == 0 or blocked) else 0
+        fight.is_trash = 1 if raw.get("encounterID") == 0 else 0
         fight.boss_pct = _float(raw.get("bossPercentage"))
         fight.fight_pct = _float(raw.get("fightPercentage"))
         fight.last_phase = raw.get("lastPhase")
@@ -177,6 +161,12 @@ def import_report(db: Session, project: Project, host: str, code: str, client: F
     refresh_fight_covers(db, project.id, touched)
     # 0.2.0-beta4：只有「首杀及之前的战斗」变化才会改写 clear_*；post-kill 只增长 active。
     refresh_clear_snapshot(db, project.id)
+    # 0.2.1：重新导入会按 encounterID 重置 is_trash，套当前副本限制恢复显示范围
+    # （全量保留数据，只调显示；切副本不耗点数）。
+    from .prefs import get_encounter_id
+    pref_encounter_id = get_encounter_id(db, project.id)
+    if pref_encounter_id is not None:
+        apply_encounter_restriction(db, project.id, pref_encounter_id)
     db.commit()
 
     return {

@@ -241,22 +241,30 @@ def project_encounter_options(db: Session, project_id: int) -> list[dict]:
     ]
 
 
-def restrict_project_fights(db: Session, project_id: int, encounter_id: int) -> int:
-    """副本限制保存时：软删除项目中所有非所选副本的战斗（is_trash=1）。
+def apply_encounter_restriction(db: Session, project_id: int,
+                                encounter_id: int | None = None) -> int:
+    """保存 / 清除副本限制时，库内同步显示范围（不消耗 FFLogs 点数）。
 
-    与导入时的战斗级过滤同口径。统计读数只取 is_trash=0，被排除的战斗不再
-    污染进度 / DPS；取消限制后重导相关报告即可恢复（import 会按
-    ``encounterID==0`` 规则重置 is_trash）。
+    1. 先把所有已知副本的战斗恢复可见（is_trash=0）——切换副本只是改显示
+       口径，数据始终全量保留，切回来立即恢复，不需要重新导入；
+    2. 有限制时再把非所选副本的战斗软删除（is_trash=1）。所有统计读数都过滤
+       is_trash，因此进度 / DPS 立即只反映所选副本。
+
+    encounter_id 为 None（清除限制）时只做第 1 步。encounter_id 为 0 / NULL
+    的战斗（FFLogs trash 战斗或缺副本信息的老数据）保持原有标记不动。
     """
-    rows = db.scalars(select(Fight).where(
-        Fight.project_id == project_id,
-        Fight.is_trash == 0,
-        Fight.encounter_id.is_not(None),
-        Fight.encounter_id != int(encounter_id),
-    )).all()
+    rows = db.scalars(select(Fight).where(Fight.project_id == project_id)).all()
+    affected = 0
     for row in rows:
-        row.is_trash = 1
-    return len(rows)
+        if row.encounter_id and row.is_trash != 0:
+            row.is_trash = 0
+            affected += 1
+    if encounter_id is not None:
+        for row in rows:
+            if row.encounter_id and int(row.encounter_id) != int(encounter_id):
+                row.is_trash = 1
+                affected += 1
+    return affected
 
 
 def content_type_label(content_type: str | None) -> str:
