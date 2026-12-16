@@ -101,6 +101,40 @@ query ($code: String!, $start: Float!, $end: Float!, $filter: String!) {
   }
 }"""
 
+# 通用事件流查询（targetabilityupdate / Buffs / Debuffs 等小众数据流复用），
+# dataType 走变量；部分镜像 schema 不支持变量枚举，失败时调用方回退字符串拼接。
+FILTERED_EVENTS_QUERY = """
+query ($code: String!, $start: Float!, $end: Float!, $filter: String!, $dataType: EventDataType!) {
+  reportData {
+    report(code: $code) {
+      events(startTime: $start, endTime: $end, dataType: $dataType,
+             filterExpression: $filter) {
+        data
+        nextPageTimestamp
+      }
+    }
+  }
+}"""
+
+# 镜像 schema 较旧时的回退：dataType 内联的固定查询（与 FILTERED_EVENTS_QUERY 等价）。
+_FILTERED_EVENTS_FIXED = """
+query ($code: String!, $start: Float!, $end: Float!, $filter: String!) {
+  reportData {
+    report(code: $code) {
+      events(startTime: $start, endTime: $end, dataType: %s,
+             filterExpression: $filter) {
+        data
+        nextPageTimestamp
+      }
+    }
+  }
+}"""
+
+
+def _filtered_events_query_fixed(data_type: str) -> str:
+    return _FILTERED_EVENTS_FIXED % data_type
+
+
 # 单页事件上限保护：正常情况下 FFLogs 每页数千条，分页直到 nextPageTimestamp 为空。
 _CAST_EVENTS_MAX_PAGES = 100
 
@@ -134,6 +168,72 @@ def fetch_cast_events(client: "FflogsClient", code: str, start: float, end: floa
         if not nxt or not batch:
             break
         cursor = float(nxt)
+    return events
+
+
+def fetch_filtered_events(client: "FflogsClient", code: str, start: float, end: float,
+                          data_type: str, filter_expression: str,
+                          census: dict | None = None) -> list[dict]:
+    """通用事件流拉取：指定 dataType + filterExpression，自动分页，本地不过滤。
+
+    用于 targetabilityupdate（无敌窗）与无法行动状态事件等小众事件流。
+    CAST_EVENTS_QUERY 的 $filter 原样传给 filterExpression。
+    """
+    events: list[dict] = []
+    cursor = float(start)
+    for _ in range(_CAST_EVENTS_MAX_PAGES):
+        try:
+            data = client.query(FILTERED_EVENTS_QUERY, {
+                "code": code, "start": cursor, "end": float(end),
+                "filter": filter_expression, "dataType": data_type,
+            })
+        except FflogsError as exc:
+            # 部分镜像（如国服）的 schema 较旧，不接受变量形式的枚举参数：
+            # 回退到字符串拼接的固定查询（filter 内容不变，仅 dataType 内联）。
+            if "dataType" not in str(exc) and "Variable" not in str(exc) \
+                    and "variable" not in str(exc):
+                raise
+            data = client.query(_filtered_events_query_fixed(data_type), {
+                "code": code, "start": cursor, "end": float(end),
+                "filter": filter_expression,
+            })
+        report = ((data.get("reportData") or {}).get("report")) or {}
+        page = report.get("events") or {}
+        batch = page.get("data") or []
+        if census is not None:
+            _tally_cast_census(batch, census)
+        events.extend(item for item in batch if isinstance(item, dict))
+        nxt = page.get("nextPageTimestamp")
+        if not nxt or not batch:
+            break
+        cursor = float(nxt)
+    return events
+
+
+def fetch_targetability_events(client: "FflogsClient", code: str, start: float,
+                               end: float) -> list[dict]:
+    """targetabilityupdate 事件流（actor 可/不可选中翻转，带 targetable 0/1）。"""
+    return fetch_filtered_events(client, code, start, end, "All",
+                                 "type='targetabilityupdate'")
+
+
+def fetch_unable_to_act_events(client: "FflogsClient", code: str, start: float,
+                               end: float) -> list[dict]:
+    """玩家无法行动状态事件流（apply*/remove*，depth 计数由调用方做）。
+
+    filterExpression 的 ability.id 是 FFLogs 事件口径（status_id + 1e6），
+    与 xivanalysis STATUS_ID_OFFSET 一致；279 个 ID 的 in 列表实测可用。
+    """
+    from . import skilldb
+    ids = sorted(skilldb._unable_to_act_ids())  # noqa: SLF001
+    if not ids:
+        return []
+    in_list = ",".join(str(i + skilldb.STATUS_ID_OFFSET) for i in ids)
+    events: list[dict] = []
+    for data_type in ("Buffs", "Debuffs"):
+        events.extend(fetch_filtered_events(
+            client, code, start, end, data_type,
+            f"ability.id in ({in_list})"))
     return events
 
 

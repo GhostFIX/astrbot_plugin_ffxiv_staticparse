@@ -239,7 +239,7 @@ async function renderGcd(projectId, phase, identity, range) {
     ["GCD 利用率（中位）", data.median != null ? data.median.toFixed(1) + "%" : "—", "覆盖率 ÷ 个人活跃时长"],
     ["最低那把", data.lowest && data.lowest.util_pct != null ? data.lowest.util_pct.toFixed(1) + "%" : "—",
       data.lowest ? data.lowest.label : "—"],
-    ["断档把数", `${data.gap_pulls} / ${data.attended}`, `≥ ${(data.threshold_ms / 1000)} 秒断档`],
+    ["断档把数", `${data.gap_pulls} / ${data.attended}`, `断档 > 技能复唱 + 0.15s（约 ${(data.threshold_ms / 1000)} 秒）`],
     ["场均损失", data.loss_per_pull_ms != null ? (data.loss_per_pull_ms / 1000).toFixed(1) + " s" : "—", "断档总时长 ÷ 把数"],
   ];
   // 断档记录走前端同款「提醒行」，不在图上标注：对比同段队友后，只列出
@@ -264,7 +264,7 @@ async function renderGcd(projectId, phase, identity, range) {
         </div>`
       : (data.gap_pulls > 0
         ? `<div class="gap-detail"><div class="gap-line ok">该范围无「本人集中断档」提醒（出现的断档均为全团集体行为或未达集中阈值）</div></div>`
-        : `<div class="gap-detail"><div class="gap-line ok">该范围 ${data.attended} 把均未出现 ≥ ${(data.threshold_ms / 1000)} 秒断档 🎉</div></div>`);
+        : `<div class="gap-detail"><div class="gap-line ok">该范围 ${data.attended} 把均未出现超过「复唱 + 0.15s」（约 ${(data.threshold_ms / 1000)} 秒）的断档 🎉</div></div>`);
   }
   document.getElementById("app").innerHTML = `
     <div class="card">
@@ -277,7 +277,7 @@ async function renderGcd(projectId, phase, identity, range) {
         fmtPoint: (v) => v.toFixed(1) + "%",
       })}
       ${alertDetail}
-      <div class="chart-meta">FF14固定队GCD · 断档阈值 ${(data.threshold_ms / 1000)} 秒 · 红圈 = 最低那把 · 时间范围 ${rangeLabel(range)}（以最后一场战斗为基准）</div>
+      <div class="chart-meta">FF14固定队GCD · 断档阈值 = 中位复唱 + 0.15s（约 ${(data.threshold_ms / 1000)} 秒）· 红圈 = 最低那把 · 时间范围 ${rangeLabel(range)}（以最后一场战斗为基准）</div>
     </div>`;
   done();
 }
@@ -328,6 +328,28 @@ async function renderPotion(projectId, identity, range) {
       <div class="card">
         <h2>${escapeHtml(item ? item.name : identity)} · 爆发药窗口</h2>
         <div class="empty">没有可用的药窗数据：需要先完成施法补缺（v4 缓存），且喝药样本 ≥3 把才排名。</div>
+      </div>`;
+    done();
+    return;
+  }
+  // 只有未分组样本（喝药时刻分散，每个聚类点 <3 把）：不出参照轴，给趋势+提示
+  if (!item.groups.length) {
+    const series0 = item.ungrouped.map((w) => ({
+      date: w.date, label: w.label, is_kill: w.is_kill, value: w.gcd,
+    }));
+    document.getElementById("app").innerHTML = `
+      <div class="card">
+        <h2>${escapeHtml((data.project_name || "项目") + " · " + item.name + (item.position ? `（${item.job || "?"} · ${item.position}）` : ""))} · 近 ${item.attended} 把</h2>
+        <div class="skill-info">
+          <div>
+            <div class="nm">爆发药窗口（战斗级）</div>
+            <div class="tp">喝药样本 ${item.ungrouped.length} 把，但喝药时刻分散、未能聚成可排名组（同点附近 ≥3 把才排名），不出参照轴对比</div>
+          </div>
+        </div>
+        <div class="conclusion">结论：暂无足够同喝药点的样本做轴对比；固定喝药时点后积累 ≥3 把即可排名。</div>
+        <div class="chart-title">药内 GCD 数 · 每把（散点 + 7 把移动中位）</div>
+        ${scatterSVG(series0, { fmtPoint: (v) => v + " 个" })}
+        <div class="chart-meta">FF14固定队药轴 · 窗口 = 喝药起 ${(data.window_ms / 1000)} 秒 · 时间范围 ${rangeLabel(range)}</div>
       </div>`;
     done();
     return;

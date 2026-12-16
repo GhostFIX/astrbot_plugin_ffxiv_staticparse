@@ -46,6 +46,8 @@ OGCD_CATEGORY = 4  # 能力
 ITEM_GUID_OFFSET = 1_000_000
 CN_ITEM_GUID_OFFSET = 34_559_509
 
+STATUS_ID_OFFSET = 1_000_000  # FFLogs 状态事件 abilityGameID = status_id + 1e6
+
 _lock = threading.Lock()
 
 
@@ -179,6 +181,49 @@ def potion_info(action_id) -> dict | None:
 
 def is_potion(action_id) -> bool:
     return potion_info(action_id) is not None
+
+
+@lru_cache(maxsize=1)
+def _unable_to_act_ids() -> frozenset[int]:
+    """无法行动状态表（data/skills/unable_to_act.json，源自 xivanalysis MIT）。
+
+    存的是原始 status_id；匹配 FFLogs 事件时自行加 STATUS_ID_OFFSET。
+    """
+    path = SKILLS_DIR / "unable_to_act.json"
+    if not path.exists():
+        return frozenset()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return frozenset()
+    return frozenset(int(i) for i in (data.get("status_ids") or []))
+
+
+def is_unable_to_act_status(game_id) -> bool:
+    """FFLogs buffs/debuffs 事件的 abilityGameID 是否属于无法行动状态。"""
+    try:
+        guid = int(game_id)
+    except (TypeError, ValueError):
+        return False
+    return (guid - STATUS_ID_OFFSET) in _unable_to_act_ids() or guid in _unable_to_act_ids()
+
+
+def cast_info(action_id, level: int | None = None) -> dict | None:
+    """GCD 名义时长（秒）：{cast, recast}；查不到返回 None。
+
+    对齐 xivanalysis AlwaysBeCasting：单技能占用 = max(吟唱, 复唱)，
+    硬读条（吟唱 ≥ 2.5s）另加 100ms 动画锁（调用方处理，见 analysis.gcd_analysis）。
+    """
+    row = skill_info(action_id, level)
+    if row is None:
+        return None
+    try:
+        cast = float(row.get("cast_time") or 0.0)
+        recast = float(row.get("recast_time") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    return {"cast": cast, "recast": recast}
+
 
 
 def gcd_category(action_id, level: int | None = None) -> str | None:

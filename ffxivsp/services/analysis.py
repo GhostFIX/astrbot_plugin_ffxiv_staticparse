@@ -1,13 +1,19 @@
 """施法分析引擎：GCD 利用率 / 断档定位与对比 / 单技能趋势 / 爆发药窗口。
 
-数据源是 dps.py 的 v4 施法缓存（casts_json["__log"]：fight 相对毫秒时间戳流）。
-口径（与 docs/design 二期定稿一致）：
+数据源是 dps.py 的 v5 施法缓存（casts_json["__log"]：fight 相对毫秒时间戳流；
+v5 起带 "__down" 全体敌人不可选中窗与 "__uta" 玩家无法行动窗）。
+口径（0.2.1 起与 xivanalysis AlwaysBeCasting 逐点对齐，MIT 署名见 README）：
 - GCD 判定：本地技能包 action_category 2=魔法 / 3=战技；4=能力 为 oGCD；未知 id 不进 GCD。
-- GCD 利用率（xivanalysis AlwaysBeCasting 思路）：相邻 GCD cast 事件间隔，
-  每段最多计 1 个 GCD 周期（周期 = 本窗口 ≤6s 间隔的中位数，回退 2.5s），
-  覆盖率 ÷ 个人 activeTime。不做「理论 cast 数」估算。
-- 断档：连续时间轴上相邻 GCD 间隔 ≥6s；断档时长 = 间隔 - 周期（浪费部分）。
-  15s 桶只做跨人对比归因，判定不受桶边界影响。
+- GCD 利用率：每个 GCD 占用 = max(吟唱, 复唱) × 速度系数，硬读条（吟唱 ≥ 2.5s）
+  另加 100ms 动画锁（ANIMATION_LOCK）；速度系数 = 相邻瞬发 GCD ≤6s 间隔的中位数
+  / 2500（无装备属性的等价估计，样本不足回退 1.0）。
+- 开场预读：读条起点早于窗口起点时只计 rel - 吟唱 + 占用（clamp 0）；
+  结尾 GCD 占用截断到窗口末；GCD 起点落在 downtime 内不计占用，
+  占用尾部落入 downtime 只计到 downtime 起点。
+- 分母（v5 缓存）：窗口时长 − downtime（全体敌人不可选中 + 本人无法行动）；
+  旧缓存回退个人 activeTime。
+- 断档：GCD 空转窗 > 该 leading 技能复唱 × 速度系数 + 150ms（GCD_ERROR_OFFSET），
+  硬读条窗起点 +500ms（滑读条）；与 downtime 重叠的窗剔除；断档时长 = 窗 − 复唱。
 - 断档对比提醒：本人在某桶 ≥3 把断档，且同桶有出勤队友的中位数 ≤1。
 - 爆发药：战斗级分析（跨 P）。窗口 = 喝药起 30s；窗口右界超出战斗结束 = 截断，
   截断把不参与最好/最坏排名。按喝药时刻聚类（间隔 >20s 切组，组内 ≥3 把才排名）。
@@ -32,8 +38,11 @@ from .dps import (
     phase_windows, usable_windows,
 )
 
-GAP_THRESHOLD_MS = 6_000
-GAP_CYCLE_MAX_MS = 6_000
+BASE_GCD_MS = 2_500
+ANIMATION_LOCK_MS = 100  # xivanalysis data/CONSTANTS.ts：硬读条动画锁（吟唱税）
+GCD_ERROR_OFFSET_MS = 150  # 断档判定容错 = 吟唱税 100 + GCD 抖动 50
+SLIDECAST_OFFSET_MS = 500  # 滑读条：硬读条 GCD 的断档窗起点偏移
+GAP_CYCLE_MAX_MS = 6_000  # 速度系数采样：瞬发相邻间隔上限
 DEFAULT_CYCLE_MS = 2_500
 BUCKET_MS = 15_000
 POTION_WINDOW_MS = 30_000
@@ -59,6 +68,11 @@ class PullCasts:
     logs: dict = field(default_factory=dict)
     # actor_id -> [{id, name, casts, consumable}, ...]
     abilities: dict = field(default_factory=dict)
+    # v5：全体敌人不可选中窗 [[ms, ms], ...]（fight 相对毫秒）；
+    # None = 旧版缓存无此字段（分母回退 active_ms）
+    down: list | None = None
+    # v5：actor_id -> 无法行动窗 [[ms, ms], ...]
+    uta: dict | None = None
 
     def log_for(self, identity_key: str) -> list | None:
         meta = self.identities.get(identity_key)
@@ -220,63 +234,241 @@ def collect_pull_casts(db: Session, project_id: int, phase: int | None = None,
                     "position": (member.effective_position if member else None) or "",
                     "active_ms": float(player.get("active_ms") or 0),
                 }
-            out.append(PullCasts(fight=fight, window=window, row=row, level=level,
-                                 identities=identities, logs=logs, abilities=abilities))
+            down_value = None
+            if "__down" in casts:
+                # v5 缓存 + boss 人工补充窗（data/bosses/<encounter>.json）
+                from .bosses import extra_downtime
+                down_value = list(casts.get("__down") or []) \
+                    + extra_downtime(int(fight.encounter_id or 0) or 0)
+            out.append(PullCasts(
+                fight=fight, window=window, row=row, level=level,
+                identities=identities, logs=logs, abilities=abilities,
+                down=down_value,
+                uta=(casts["__uta"] if "__uta" in casts else None)))
     return out
 
 
 # ---------------------------------------------------------------------------
-# GCD 利用率 / 断档
+# GCD 利用率 / 断档（xivanalysis AlwaysBeCasting 对齐实现）
 # ---------------------------------------------------------------------------
 
-def gcd_cycle(gcd_ts: list[int]) -> float:
-    """GCD 周期：相邻间隔 ≤6s 的中位数；样本不足回退 2.5s。"""
-    gaps = [b - a for a, b in zip(gcd_ts, gcd_ts[1:]) if b - a <= GAP_CYCLE_MAX_MS]
-    if len(gaps) >= 3:
+def _merge_windows(windows: list[list[int]]) -> list[list[int]]:
+    """排序 + 合并重叠/相邻窗口。"""
+    merged: list[list[int]] = []
+    for s, e in sorted((int(a), int(b)) for a, b in windows):
+        if merged and s <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    return merged
+
+
+def _clip_windows(windows: list[list[int]] | None,
+                  start_ms: int, end_ms: int) -> list[list[int]]:
+    """窗口裁剪到 [start_ms, end_ms] 并合并；None 输入视为空。"""
+    clipped = [
+        [max(start_ms, int(s)), min(end_ms, int(e))]
+        for s, e in (windows or []) if int(e) > start_ms and int(s) < end_ms
+    ]
+    return _merge_windows(clipped)
+
+
+def _gcd_specs(log: list, start_ms: int, end_ms: int,
+               level: int) -> list[tuple[int, int, dict | None]]:
+    """窗口内 GCD cast 序列 [(ms, action_id, cast_info)]（fight 相对毫秒，已排序）。"""
+    specs: list[tuple[int, int, dict | None]] = []
+    for ms, aid in log:
         try:
-            return float(statistics.median(gaps))
-        except statistics.StatisticsError:
-            pass
-    return float(DEFAULT_CYCLE_MS)
+            ms = int(ms)
+            aid = int(aid)
+        except (TypeError, ValueError):
+            continue
+        if not (start_ms <= ms <= end_ms):
+            continue
+        if skilldb.gcd_category(aid, level) != "gcd":
+            continue
+        specs.append((ms, aid, skilldb.cast_info(aid, level)))
+    specs.sort(key=lambda item: item[0])
+    return specs
 
 
-def gcd_analysis(log: list | None, window, active_ms: float, level: int) -> dict | None:
-    """单把 GCD 利用率 + 断档段。log 为 None（该把无此身份）返回 None。"""
+def _speed_factor(specs: list[tuple[int, int, dict | None]]) -> float:
+    """速度系数（无装备属性时的等价估计）：相邻瞬发 GCD ≤6s 间隔的中位数 / 2500。
+
+    只取 leading 技能为瞬发（吟唱 < 2.5s、复唱 ≈ 2.5s）的间隔——读条职业的
+    长读条间隔是占用而非复唱，混入会高估系数。样本不足回退 1.0。
+    """
+    gaps: list[int] = []
+    for i in range(len(specs) - 1):
+        info = specs[i][2]
+        if not info:
+            continue
+        try:
+            cast = float(info.get("cast") or 0.0)
+            recast = float(info.get("recast") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if cast >= 2.5 or recast > 2.6:
+            continue
+        gap = specs[i + 1][0] - specs[i][0]
+        if 0 < gap <= GAP_CYCLE_MAX_MS:
+            gaps.append(gap)
+    if len(gaps) >= 3:
+        return float(statistics.median(gaps)) / BASE_GCD_MS
+    return 1.0
+
+
+def _cast_duration_ms(info: dict | None, speed: float,
+                      fallback_ms: float) -> float:
+    """单 GCD 占用（毫秒）：max(吟唱, 复唱) × 速度系数，硬读条 +100ms 动画锁。
+
+    对照 xivanalysis：castTime >= adjustedBaseGCD 时 castTime += ANIMATION_LOCK，
+    再取 gcdDuration = max(castTime, recastTime)。
+    """
+    if not info:
+        return fallback_ms
+    try:
+        cast = float(info.get("cast") or 0.0) * 1000.0 * speed
+        recast = float(info.get("recast") or 0.0) * 1000.0 * speed
+    except (TypeError, ValueError):
+        return fallback_ms
+    if cast >= BASE_GCD_MS * speed:
+        cast += ANIMATION_LOCK_MS
+    return max(cast, recast)
+
+
+def _recast_ms(info: dict | None, speed: float, fallback_ms: float) -> float:
+    if not info:
+        return fallback_ms
+    try:
+        return float(info.get("recast") or 0.0) * 1000.0 * speed
+    except (TypeError, ValueError):
+        return fallback_ms
+
+
+def gcd_analysis(log: list | None, window, active_ms: float, level: int,
+                 down: list | None = None, uta: list | None = None) -> dict | None:
+    """单把 GCD 利用率 + 断档段（xivanalysis AlwaysBeCasting 口径）。
+
+    log 为 None（该把无此身份）返回 None。down/uta 为 None 表示旧版缓存
+    （分母回退 active_ms）；给定时分母 = 窗口时长 − downtime 合并窗。
+    """
     if log is None:
         return None
     start_ms = int(window.start_ms)
     end_ms = int(window.end_ms)
-    events = [(int(ms), int(aid)) for ms, aid in log
-              if start_ms <= int(ms) <= end_ms]
-    events.sort(key=lambda e: e[0])
-    gcd_ts = [ms for ms, aid in events if skilldb.gcd_category(aid, level) == "gcd"]
-    if len(gcd_ts) < 2:
-        return {"gcd_count": len(gcd_ts), "cycle_ms": DEFAULT_CYCLE_MS,
+    window_len = end_ms - start_ms
+    specs = _gcd_specs(log, start_ms, end_ms, level)
+    legacy = down is None
+    down_w = _clip_windows(down, start_ms, end_ms)
+    uta_w = _clip_windows(uta, start_ms, end_ms)
+    downtime_w = _merge_windows(down_w + uta_w)
+    if legacy:
+        denominator = float(active_ms or 0)
+    else:
+        downtime_ms = sum(e - s for s, e in downtime_w)
+        denominator = float(max(0, window_len - downtime_ms))
+    if len(specs) < 2:
+        return {"gcd_count": len(specs), "cycle_ms": DEFAULT_CYCLE_MS,
                 "coverage_ms": 0, "util_pct": None, "gaps": []}
-    cycle = gcd_cycle(gcd_ts)
-    gaps_raw = [b - a for a, b in zip(gcd_ts, gcd_ts[1:])]
-    coverage = sum(min(g, cycle) for g in gaps_raw)
-    coverage += min(cycle, max(0, end_ms - gcd_ts[-1]))
-    util = (coverage / active_ms * 100.0) if active_ms > 0 else None
+    speed = _speed_factor(specs)
+    base_recast = BASE_GCD_MS * speed
+
+    def _downtime_at(t_ms: int) -> bool:
+        return any(s <= t_ms < e for s, e in downtime_w)
+
+    # ---- 覆盖率：逐 GCD 占用求和（预读 / 结尾截断 / downtime 剔除） ----
+    coverage = 0.0
+    for ms, _aid, info in specs:
+        duration = _cast_duration_ms(info, speed, base_recast)
+        cast_ms = (float(info.get("cast") or 0.0) * 1000.0 * speed) if info else 0.0
+        cast_start = ms - cast_ms
+        if _downtime_at(int(cast_start)):
+            continue  # 起点在 downtime 内的 GCD 不计占用（considerCast=False）
+        rel = ms - start_ms
+        if cast_ms > rel:
+            # 开场预读：读条起点早于窗口起点，只计窗口内部分但补足占用
+            uptime = rel - cast_ms + duration
+        elif ms + duration > end_ms:
+            # 结尾 GCD：占用截断到窗口末
+            uptime = float(end_ms - ms)
+        else:
+            uptime = duration
+        # 占用尾部落入 downtime：只计到 downtime 起点
+        if uptime > 0:
+            hit = next((s for s, _e in downtime_w if ms < s < ms + uptime), None)
+            if hit is not None:
+                uptime = float(hit - ms)
+        coverage += max(0.0, uptime)
+
+    util = (coverage / denominator * 100.0) if denominator > 0 else None
     if util is not None:
         util = max(0.0, min(100.0, util))
-    segments = [{
-        "start_ms": a, "start_rel_ms": a - start_ms,
-        "dur_ms": int(g - cycle),
-    } for a, g in zip(gcd_ts, gaps_raw) if g >= GAP_THRESHOLD_MS]
+
+    # ---- 断档窗：> leading 复唱 + 150ms；滑读条偏移；剔除 downtime 重叠 ----
+    def _begincast_offset_ms(info: dict | None) -> float:
+        """该 cast 的读条时长（毫秒，含速度系数）：>0 表示日志里有 prepare
+        （begincast）事件。xivanalysis 的 onBeginCast 对任何读条技能都关窗，
+        不看是否硬读条（≥2.5s）。"""
+        if not info:
+            return 0.0
+        try:
+            return float(info.get("cast") or 0.0) * 1000.0 * speed
+        except (TypeError, ValueError):
+            return 0.0
+
+    segments: list[dict] = []
+    for i in range(len(specs) - 1):
+        ms, _aid, info = specs[i]
+        next_ms, _naid, next_info = specs[i + 1]
+        lead_recast = _recast_ms(info, speed, base_recast)
+        # 窗起点：leading 有读条 → +500ms 滑读条（xivanalysis SLIDECAST_OFFSET，
+        # lastBeginCast 在每次 cast 后清空，瞬发 leading 不加）。
+        win_start = ms + (SLIDECAST_OFFSET_MS if _begincast_offset_ms(info) > 0 else 0)
+        # 窗关闭：下一 GCD 有读条时关闭于其 begincast（xivanalysis onBeginCast
+        # 先于此 cast 事件到达）；瞬发关闭于其 cast 完成时刻。
+        next_cast = _begincast_offset_ms(next_info)
+        stop = next_ms - next_cast if next_cast > 0 else next_ms
+        if stop - win_start <= lead_recast + GCD_ERROR_OFFSET_MS:
+            continue
+        if any(win_start < e and stop > s for s, e in downtime_w):
+            continue  # 与 downtime 重叠的窗剔除（xivanalysis 同口径）
+        segments.append({
+            "start_ms": win_start,
+            "start_rel_ms": win_start - start_ms,
+            "dur_ms": int(stop - win_start - lead_recast),
+        })
+    # 末尾未闭合窗：关闭于窗口末（xivanalysis 关闭于 complete）
+    last_ms, _laid, last_info = specs[-1]
+    last_start = last_ms + (SLIDECAST_OFFSET_MS
+                            if _begincast_offset_ms(last_info) > 0 else 0)
+    last_recast = _recast_ms(last_info, speed, base_recast)
+    if end_ms - last_start > last_recast + GCD_ERROR_OFFSET_MS \
+            and not any(last_start < e and end_ms > s for s, e in downtime_w):
+        segments.append({
+            "start_ms": last_start,
+            "start_rel_ms": last_start - start_ms,
+            "dur_ms": int(end_ms - last_start - last_recast),
+        })
     return {
-        "gcd_count": len(gcd_ts), "cycle_ms": round(cycle, 1),
+        "gcd_count": len(specs), "cycle_ms": round(base_recast, 1),
         "coverage_ms": int(coverage), "util_pct": round(util, 2) if util is not None else None,
         "gaps": segments,
+        "downtime_ms": (sum(e - s for s, e in downtime_w) if not legacy else None),
     }
 
 
 def phase_gcd_overview(pulls: list[PullCasts], identity: str) -> dict:
     """GCD 利用率命令/面板视图：每把序列 + 汇总。"""
     series = []
+    cycles: list[float] = []
     for pull in pulls:
+        meta = pull.identities.get(identity) or {}
+        actor_id = meta.get("actor_id")
+        uta = (pull.uta or {}).get(int(actor_id)) if (pull.uta and actor_id) else None
         analysis = gcd_analysis(pull.log_for(identity), pull.window,
-                                pull.active_ms_for(identity), pull.level)
+                                pull.active_ms_for(identity), pull.level,
+                                down=pull.down, uta=uta)
         entry = {
             "fight_id": int(pull.fight.id),
             "date": int(pull.fight.start_at),
@@ -287,6 +479,8 @@ def phase_gcd_overview(pulls: list[PullCasts], identity: str) -> dict:
         if analysis is not None:
             entry["util_pct"] = analysis["util_pct"]
             entry["gaps"] = analysis["gaps"]
+            if analysis.get("cycle_ms"):
+                cycles.append(float(analysis["cycle_ms"]))
         series.append(entry)
     values = [s["util_pct"] for s in series if s["util_pct"] is not None]
     gap_pulls = sum(1 for s in series if s["gaps"])
@@ -296,6 +490,8 @@ def phase_gcd_overview(pulls: list[PullCasts], identity: str) -> dict:
     if values:
         lowest_val = min(values)
         lowest = next((s for s in series if s["util_pct"] == lowest_val), None)
+    threshold = (round(statistics.median(cycles)) + GCD_ERROR_OFFSET_MS) if cycles \
+        else round(DEFAULT_CYCLE_MS) + GCD_ERROR_OFFSET_MS
     return {
         "identity": identity,
         "series": series,
@@ -305,7 +501,7 @@ def phase_gcd_overview(pulls: list[PullCasts], identity: str) -> dict:
         "gap_total_ms": gap_total_ms,
         "loss_per_pull_ms": round(gap_total_ms / attended) if attended else None,
         "attended": attended,
-        "threshold_ms": GAP_THRESHOLD_MS,
+        "threshold_ms": threshold,
     }
 
 
@@ -389,7 +585,10 @@ def gaps_heatmap(pulls: list[PullCasts]) -> dict | None:
                 "position": meta["position"], "buckets": {}, "attended": 0,
             })
             analysis = gcd_analysis(pull.log_for(key), pull.window,
-                                    pull.active_ms_for(key), pull.level)
+                                    pull.active_ms_for(key), pull.level,
+                                    down=pull.down,
+                                    uta=(pull.uta or {}).get(int(meta["actor_id"]))
+                                    if pull.uta else None)
             if analysis is None:
                 continue
             bucket["attended"] += 1
@@ -452,7 +651,8 @@ def gaps_heatmap(pulls: list[PullCasts]) -> dict | None:
     players.sort(key=lambda p: (position_sort(p["position"]), p["name"]))
     return {
         "pulls": len(pulls), "bucket_ms": BUCKET_MS,
-        "threshold_ms": GAP_THRESHOLD_MS, "players": players, "rows": rows,
+        "threshold_ms": round(DEFAULT_CYCLE_MS) + GCD_ERROR_OFFSET_MS,
+        "players": players, "rows": rows,
         "alerts": alerts,
     }
 

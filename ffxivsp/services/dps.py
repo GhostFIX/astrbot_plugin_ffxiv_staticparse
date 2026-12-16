@@ -57,7 +57,7 @@ query ($code: String!, $fightIDs: [Int], $start: Float!, $end: Float!, $dataType
 # v3 一致（每 actor 一个 abilities 列表），另加 "__log"：每 actor 的
 # (fight 相对毫秒, ability_id) 时间戳对，供 GCD 利用率 / 断档 / 爆发药窗分析。
 # 只拉 Casts 一个 dataType；P1 窗口前探 12 秒抓倒数喝药（允许负时间戳，只保留道具）。
-CASTS_VERSION = 4
+CASTS_VERSION = 5
 P1_PREFETCH_MS = 12_000
 # 点数保险丝：补缺前查询 rateLimit，剩余点数低于该值即暂停（记录日志）。
 POINTS_FLOOR = 300
@@ -287,11 +287,13 @@ def _parse_cast_events(events: list[dict], actor_ids: set[int], fight: Fight,
                        window: PhaseWindow, base_ms: int, level: int | None) -> dict:
     """把 events cast 事件流整理成 v4 缓存。
 
-    返回 ``{"__v": 4, "<actor>": [abilities...], "__log": {"<actor>": [[ms, id], ...]}}``：
+    返回 ``{"__v": 5, "<actor>": [abilities...], "__log": {...}, "__down": [...], "__uta": {...}}``：
     - abilities 形状与 v3 一致（id / name / casts / consumable），前端无需改动；
     - ``__log`` 的时间戳为 fight 相对毫秒（绝对时间 - fight.start_at）；
     - P1 前探窗口（ms < 0）只保留爆发药等道具 cast，其余战前事件不进日志；
     - 道具 cast（含倒数喝药）计入 P1 的 abilities 计数，保证「每把喝了几瓶」可用。
+    - ``__down``（v5 新增）：全体敌人不可选中时段 [[start_ms, end_ms], ...]（fight 相对毫秒）；
+    - ``__uta``（v5 新增）：各玩家无法行动窗口 {"<actor>": [[start_ms, end_ms], ...]}。
     """
     from . import skilldb
 
@@ -335,6 +337,137 @@ def _parse_cast_events(events: list[dict], actor_ids: set[int], fight: Fight,
     return casts
 
 
+def _clamp_windows(windows: list[list[int]], start_ms: int,
+                   end_ms: int) -> list[list[int]]:
+    """窗口裁剪到 [start_ms, end_ms]、排序、合并重叠，丢弃零/负长度。"""
+    clipped = sorted(
+        [max(start_ms, int(s)), min(end_ms, int(e))]
+        for s, e in windows if int(e) > start_ms and int(s) < end_ms
+    )
+    merged: list[list[int]] = []
+    for s, e in clipped:
+        if e <= s:
+            continue
+        if merged and s <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    return merged
+
+
+def _parse_targetability_windows(events: list[dict], actor_ids: set[int],
+                                 window: PhaseWindow, base_ms: int) -> list[list[int]]:
+    """targetabilityupdate 事件 → 全体敌人不可选中时段（fight 相对毫秒）。
+
+    对齐 xivanalysis Downtime 的 invulnerability(untargetable) 口径，多目标泛化：
+    只要还有任一敌人可选中就不算 downtime；全部不可选中才计入。
+    事件乱序时按 (timestamp, actor) 排序后折叠；初始状态假设为可选中。
+    """
+    edges: dict[int, list[tuple[int, int]]] = {}
+    for event in events:
+        try:
+            ts = int(event.get("timestamp") or 0)
+            actor = int(event.get("targetID") or 0)
+            flag = int(event.get("targetable"))
+        except (TypeError, ValueError):
+            continue
+        if actor <= 0 or actor in actor_ids:
+            continue  # 只关心敌人 actor
+        edges.setdefault(actor, []).append((ts - base_ms, flag))
+    if not edges:
+        return []
+    # 每 actor 折叠成不可选中区间
+    unavailable: list[list[int]] = []
+    for actor, seq in edges.items():
+        seq.sort(key=lambda item: item[0])
+        down_from: int | None = None
+        state = 1  # 假设窗口起点可选中
+        for ms, flag in seq:
+            if flag == 0 and state == 1:
+                down_from = ms
+            elif flag == 1 and state == 0 and down_from is not None:
+                unavailable.append([down_from, ms])
+                down_from = None
+            state = flag
+        if state == 0 and down_from is not None:
+            unavailable.append([down_from, down_from])  # 窗口末尾仍不可选中：裁剪时丢弃
+    if not unavailable:
+        return []
+    # 全部敌人同时不可选中 = 所有 actor 区间的交集
+    unavailable.sort()
+    merged: list[list[int]] = []
+    for s, e in unavailable:
+        if merged and s <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    overlap_count = len(edges)
+    # 扫描线：在合并区间上数同时覆盖的 actor 数
+    points: list[tuple[int, int]] = []
+    for s, e in unavailable:
+        points.append((s, 1))
+        points.append((e, -1))
+    points.sort()
+    out: list[list[int]] = []
+    depth = 0
+    seg_start: int | None = None
+    for t, delta in points:
+        depth += delta
+        if depth == overlap_count and seg_start is None:
+            seg_start = t
+        elif depth < overlap_count and seg_start is not None:
+            out.append([seg_start, t])
+            seg_start = None
+    return _clamp_windows(out, int(window.start_ms), int(window.end_ms))
+
+
+def _parse_unable_to_act_windows(events: list[dict], actor_ids: set[int],
+                                 window: PhaseWindow,
+                                 base_ms: int) -> dict[str, list[list[int]]]:
+    """玩家无法行动窗口（fight 相对毫秒）。
+
+    对齐 xivanalysis UnableToAct：apply*/remove* 做 depth 计数（多个状态叠加
+    不重复计窗），refresh*/stack 事件忽略；窗口关闭于阶段末尾。
+    """
+    deltas: dict[int, list[tuple[int, int]]] = {}
+    for event in events:
+        etype = str(event.get("type") or "")
+        if etype in ("applybuff", "applydebuff"):
+            delta = 1
+        elif etype in ("removebuff", "removedebuff"):
+            delta = -1
+        else:
+            continue
+        try:
+            ts = int(event.get("timestamp") or 0)
+            actor = int(event.get("targetID") or 0)
+        except (TypeError, ValueError):
+            continue
+        if actor not in actor_ids:
+            continue
+        deltas.setdefault(actor, []).append((ts - base_ms, delta))
+    out: dict[str, list[list[int]]] = {}
+    for actor, seq in deltas.items():
+        seq.sort(key=lambda item: item[0])
+        windows: list[list[int]] = []
+        depth = 0
+        seg_start: int | None = None
+        for ms, delta in seq:
+            depth += delta
+            if depth == 1 and delta > 0:
+                seg_start = ms
+            elif depth <= 0 and seg_start is not None:
+                windows.append([seg_start, ms])
+                seg_start = None
+                depth = 0
+        if seg_start is not None:
+            windows.append([seg_start, int(window.end_ms)])
+        clamped = _clamp_windows(windows, int(window.start_ms), int(window.end_ms))
+        if clamped:
+            out[str(actor)] = clamped
+    return out
+
+
 def fetch_phase_events(db: Session, client, fight: Fight, window: PhaseWindow) -> dict:
     """按阶段窗口拉取 cast 事件流并整理为 v4 施法缓存（内部做 P1 前探）。"""
     from .encounters import project_encounter_fields
@@ -365,7 +498,24 @@ def fetch_phase_events(db: Session, client, fight: Fight, window: PhaseWindow) -
     level = None
     if project is not None:
         level = pick_level(project_encounter_fields(db, project).get("duty_level"))
-    return _parse_cast_events(events, actor_ids, fight, window, base, level)
+    casts = _parse_cast_events(events, actor_ids, fight, window, base, level)
+    # v5：downtime 数据流（targetabilityupdate + 无法行动状态事件）。
+    # 失败不能让整段缓存作废（旧缓存仍有 GCD 数据），记警告并留空——
+    # 留空时分母回退 active_ms 口径，见 analysis.gcd_analysis。
+    try:
+        from .fflogs import fetch_targetability_events, fetch_unable_to_act_events
+        down_events = fetch_targetability_events(client, report.code, start, end)
+        casts["__down"] = _parse_targetability_windows(
+            down_events, actor_ids, window, base)
+        uta_events = fetch_unable_to_act_events(client, report.code, start, end)
+        casts["__uta"] = _parse_unable_to_act_windows(
+            uta_events, actor_ids, window, base)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("downtime 事件拉取失败 fight=%s P%s：%s",
+                       fight.fight_id, window.phase, exc)
+        casts.setdefault("__down", [])
+        casts.setdefault("__uta", {})
+    return casts
 
 
 def _completed_windows(fight: Fight) -> list[PhaseWindow]:

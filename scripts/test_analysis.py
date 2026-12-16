@@ -5,6 +5,7 @@
 """
 
 import sys
+import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -172,6 +173,132 @@ class TestPotionGrouping(unittest.TestCase):
         # 截断把（威力虚高 50000）不得进 best/worst 排名池
         self.assertNotEqual(summary["best"]["potency"], 50_000)
         self.assertEqual(summary["truncated"], 1)
+
+
+class TestAbcAlignment(unittest.TestCase):
+    """0.2.1 全对齐 xivanalysis AlwaysBeCasting 的口径测试。
+
+    真实技能样本（100 档技能包）：
+    - HARDCAST = 冰封(154)：吟唱 3.5s 复唱 2.5s → 占用 3.6s（含 100ms 动画锁）
+    - INSTANT_A/B = 日珥斩(16457) / 沥血剑(3538)：瞬发 2.5s 复唱
+    """
+
+    HARDCAST = 154
+    INSTANT_A = 16457
+    INSTANT_B = 3538
+
+    def _uniform(self, aid, cycle, end=120_000, start=0):
+        events = []
+        t = start
+        while t <= end - cycle:
+            events.append((t, aid))
+            t += cycle
+        return events
+
+    def test_hardcast_chain_full_coverage_no_false_gaps(self):
+        """读条链：占用 = max(吟唱+动画锁, 复唱) = 3.6s，连续读条不构成断档。
+
+        33 个 GCD @3600ms：首个 @0 按预读计 100ms（0-3500+3600），
+        覆盖 = 100 + 32×3600 = 115300 → 96.08；仅末尾空转 1 个断档。
+        """
+        log = self._uniform(self.HARDCAST, 3600)
+        result = analysis.gcd_analysis(log, make_window(), 120_000, LEVEL)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["util_pct"], 96.08)
+        self.assertEqual(result["gaps"],
+                         [{"start_ms": 115_700, "start_rel_ms": 115_700,
+                           "dur_ms": 1800}])
+
+    def test_caster_tax_and_long_recast(self):
+        """红宝石毁荡：吟唱 2.8s(≥2.5 → +100ms 税) 复唱 3.0s → 占用 3.0s；
+        38 个 @3100ms 连续施放不构成断档；首个 @0 按预读计 200ms
+        （0-2800+3000），覆盖 = 200 + 37×3000 = 111200 → 92.67。"""
+        rows = json.loads((REPO_SKILLS / "100" / "skills.json").read_text(encoding="utf-8"))
+        rows = rows.get("skills", rows)
+        ruby = next(r for r in rows if int(r["action_id"]) == 25817)  # 红宝石毁荡
+        self.assertGreaterEqual(float(ruby["cast_time"]), 2.5)
+        self.assertEqual(float(ruby["recast_time"]), 3.0)
+        log = self._uniform(25817, 3100)
+        result = analysis.gcd_analysis(log, make_window(), 120_000, LEVEL)
+        self.assertEqual(result["util_pct"], 92.67)
+        self.assertEqual(result["gaps"],
+                         [{"start_ms": 115_200, "start_rel_ms": 115_200,
+                           "dur_ms": 1800}])
+
+    def test_speed_factor_from_instant_gaps(self):
+        """瞬发 2.31s 间隔 → 速度系数 0.924（cycle_ms≈2310），不构成断档；
+        覆盖 = 51×2310 = 117810 → 98.17；仅末尾空转 1 个断档。"""
+        log = self._uniform(self.INSTANT_A, 2310)
+        result = analysis.gcd_analysis(log, make_window(), 120_000, LEVEL)
+        self.assertAlmostEqual(result["cycle_ms"], 2310, delta=5)
+        self.assertEqual(result["gaps"],
+                         [{"start_ms": 115_500, "start_rel_ms": 115_500,
+                           "dur_ms": 2190}])
+        self.assertAlmostEqual(result["util_pct"], 98.17, places=1)
+
+    def test_downtime_denominator_and_exclusions(self):
+        """v5 分母 = 窗口 − downtime（无敌+无法行动合并）；downtime 内的 GCD
+        不计占用、断档窗重叠剔除。覆盖率 = 120000 − 5×2500 = 107500，
+        分母 108000 → 99.54。"""
+        log = self._uniform(self.INSTANT_A, 2500)
+        result = analysis.gcd_analysis(log, make_window(), 120_000, LEVEL,
+                                       down=[[30_000, 40_000]],
+                                       uta=[[60_000, 62_000]])
+        self.assertEqual(result["downtime_ms"], 12_000)
+        self.assertEqual(result["gaps"], [])
+        self.assertEqual(result["coverage_ms"], 107_500)
+        self.assertEqual(result["util_pct"], 99.54)
+
+    def test_slidecast_offset(self):
+        """硬读条后 2.6s 接瞬发：滑读条窗 500→2600 = 2100 < 2650 不构成断档；
+        链中 0 断档，仅末尾空转 1 个断档（起点 = 最后 cast @10400）。"""
+        log = [(0, self.HARDCAST), (2600, self.INSTANT_A),
+               (5200, self.INSTANT_A), (7800, self.INSTANT_A),
+               (10400, self.INSTANT_A)]
+        result = analysis.gcd_analysis(log, make_window(0, 120_000), 120_000, LEVEL)
+        self.assertEqual(len(result["gaps"]), 1)
+        self.assertEqual(result["gaps"][0]["start_rel_ms"], 10_400)
+
+    def test_slidecast_gap_after_delay(self):
+        """硬读条后 4s 才接瞬发：窗 = 4500-500=4000 > 2650 → 断档 1500。"""
+        log = [(0, self.HARDCAST), (4500, self.INSTANT_A),
+               (7000, self.INSTANT_A), (9500, self.INSTANT_A),
+               (12000, self.INSTANT_A)]
+        result = analysis.gcd_analysis(log, make_window(0, 120_000), 120_000, LEVEL)
+        seg = result["gaps"][0]
+        self.assertEqual(seg["start_rel_ms"], 500)
+        self.assertEqual(seg["dur_ms"], 1500)
+
+    def test_precast_and_end_clamp(self):
+        """开场预读（读条起点在窗口前）与结尾截断。"""
+        # 预读：冰封 @1000，吟唱起点 -2500 → uptime = 1000 - 3500 + 3600 = 1100
+        # 后续瞬发每 2.5s；最后 @117500 占用截断到 120000（2500）
+        log = [(1000, self.HARDCAST)] \
+            + [(t, self.INSTANT_A) for t in range(4600, 117501, 2500)]
+        result = analysis.gcd_analysis(log, make_window(), 120_000, LEVEL)
+        self.assertIsNotNone(result["util_pct"])
+
+    def test_softcast_closes_at_begincast(self):
+        """软读条（吟唱 1.5s < 2.5s，如召唤毁荡）也关闭于 begincast：
+        瞬发后 3.0s 接软读条不构成断档（旧实现按完成时刻关窗误判 ~0.35s）。"""
+        rows = json.loads((REPO_SKILLS / "100" / "skills.json").read_text(encoding="utf-8"))
+        rows = rows.get("skills", rows)
+        ruin = next(r for r in rows if int(r["action_id"]) == 163)  # 召唤毁荡
+        self.assertLess(float(ruin["cast_time"]), 2.5)
+        log = [(0, self.INSTANT_A), (3000, 163),
+               (5500, 163), (8000, 163), (10500, 163)]
+        result = analysis.gcd_analysis(log, make_window(), 120_000, LEVEL)
+        # 链中 0 断档，仅末尾空转 1 个断档（起点 = 最后 cast 10500 + 500 滑读条）
+        self.assertEqual(len(result["gaps"]), 1)
+        self.assertEqual(result["gaps"][0]["start_rel_ms"], 11_000)
+
+    def test_trailing_unclosed_window(self):
+        """末尾未闭合窗：最后 GCD 后空转到窗口末应报断档。"""
+        log = [(t, self.INSTANT_A) for t in range(0, 90_001, 2500)]
+        result = analysis.gcd_analysis(log, make_window(), 120_000, LEVEL)
+        seg = result["gaps"][-1]
+        self.assertEqual(seg["start_rel_ms"], 90_000)
+        self.assertEqual(seg["dur_ms"], 120_000 - 90_000 - 2500)
 
 
 class TestRangeCutoff(unittest.TestCase):

@@ -184,7 +184,7 @@ function render(el, project, me) {
     ? "下方百分比 = 个人中位 ÷ 团队个人中位（相对团队）"
     : "下方百分比 = 个人中位 ÷ 团队中位团伤（团队贡献占比）";
   const gcdBadge = state.gcd && state.gcd.median != null
-    ? `<span class="dps-gcd-badge" title="GCD 利用率 = GCD 覆盖时长 ÷ 个人 activeTime；断档 = 相邻 GCD 间隔 ≥6s">GCD ${fmtPct(state.gcd.median)}</span>` : "";
+    ? `<span class="dps-gcd-badge" title="GCD 利用率 = GCD 占用时长 ÷（窗口时长 − 无敌/无法行动）；断档 = 空转超过技能复唱 + 0.15s（对齐 xivanalysis）">GCD ${fmtPct(state.gcd.median)}</span>` : "";
   const gcdSub = state.gcd && state.gcd.median != null
     ? (state.gcd.lowest
       ? `中位 · 最低 ${fmtPct(state.gcd.lowest.util_pct)}（${esc(state.gcd.lowest.label)}）`
@@ -747,7 +747,7 @@ function drawPotionWindowChart(el) {
 
 function gapsSectionHTML(phaseText) {
   const head = `<div class="panel-head"><h3>断档对比 · ${esc(phaseText)}</h3>
-    <span class="muted sm">每格 = 该玩家在该 15 秒里断了 ≥6s GCD 的把数 · 出勤把数做分母 · 该阶段 ≥5 把才显示</span></div>`;
+    <span class="muted sm">每格 = 该玩家在该 15 秒里出现 GCD 断档（空转超过技能复唱 + 0.15s）的把数 · 出勤把数做分母 · 该阶段 ≥5 把才显示</span></div>`;
   const gaps = state.gaps;
   if (!gaps || !gaps.rows || !gaps.rows.length || !gaps.players || !gaps.players.length) {
     return `<section class="card dps-gaps-card">${head}<div class="empty">该阶段把数不足（≥5 把）或暂无断档数据。</div></section>`;
