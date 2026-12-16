@@ -19,7 +19,6 @@ REPO_SKILLS = Path(__file__).resolve().parent.parent / "data" / "skills"
 
 def _real_ids() -> tuple[int, int, int, int]:
     """从 100 档技能包取真实 (GCD, GCD, oGCD, 爆发药 item) id。"""
-    import json
     rows = json.loads((REPO_SKILLS / "100" / "skills.json").read_text(encoding="utf-8"))
     rows = rows.get("skills", rows)
     gcd = [int(r["action_id"]) for r in rows

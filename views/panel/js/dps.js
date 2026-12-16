@@ -116,8 +116,10 @@ async function load(el, project, me) {
         state.skillVersion = manifest.game_version || "";
       } catch { state.skillVersion = ""; }
     }
+    // 主数据已到先出页面（GCD/断档/爆发药区块显示加载中）， extras 到达后再补渲染。
+    render(el, project, me, true);
     await loadCastsExtras(project);
-    render(el, project, me);
+    render(el, project, me, false);
   } catch (error) {
     root.innerHTML = `<div class="empty">${esc(error.message)}</div>`;
   }
@@ -153,7 +155,7 @@ function teamMinMax(data) {
   return `最高 ${fmtNum(Math.max(...values))} / 最低 ${fmtNum(Math.min(...values))}`;
 }
 
-function render(el, project, me) {
+function render(el, project, me, extrasPending = false) {
   // 选中技能等局部变化也会走整页重建：先记住施法列表滚动位置，渲染后恢复。
   const scroller = el.querySelector(".dps-abilities");
   const scrollTop = scroller ? scroller.scrollTop : 0;
@@ -290,8 +292,8 @@ function render(el, project, me) {
       </div>
       <div class="dps-skill-tip" hidden></div>
     </section>
-    ${gapsSectionHTML(phaseText)}
-    ${potionSectionHTML()}
+    ${gapsSectionHTML(phaseText, extrasPending)}
+    ${potionSectionHTML(extrasPending)}
   </div>`;
   bind(el, project, me);
   drawTrend(el.querySelector(".dps-trend"), data);
@@ -745,10 +747,13 @@ function drawPotionWindowChart(el) {
 // 断档对比（15s 桶热图）
 // ---------------------------------------------------------------------------
 
-function gapsSectionHTML(phaseText) {
+function gapsSectionHTML(phaseText, pending = false) {
   const head = `<div class="panel-head"><h3>断档对比 · ${esc(phaseText)}</h3>
     <span class="muted sm">每格 = 该玩家在该 15 秒里出现 ≥6s GCD 断档的把数 · 出勤把数做分母 · 该阶段 ≥5 把才显示</span></div>`;
   const gaps = state.gaps;
+  if (pending && !gaps) {
+    return `<section class="card dps-gaps-card">${head}<div class="empty">断档对比加载中…</div></section>`;
+  }
   if (!gaps || !gaps.rows || !gaps.rows.length || !gaps.players || !gaps.players.length) {
     return `<section class="card dps-gaps-card">${head}<div class="empty">该阶段把数不足（≥5 把）或暂无断档数据。</div></section>`;
   }
@@ -1008,10 +1013,13 @@ function potionIdentityBlock() {
     ${body}</div>`;
 }
 
-function potionSectionHTML() {
+function potionSectionHTML(pending = false) {
   const head = `<div class="panel-head"><h3>爆发药（战斗级）</h3>
     <span class="muted sm">按喝药时刻自动分组 · 间隔 >20s 切组 · 组内 ≥3 把才排名 · 仅统计阶段缓存齐全的把</span></div>`;
   const pd = state.potionData;
+  if (pending && !pd) {
+    return `<section class="card dps-potion-card">${head}<div class="empty">爆发药数据加载中…</div></section>`;
+  }
   if (!pd || !pd.identities || !pd.identities.length) {
     return `<section class="card dps-potion-card">${head}<div class="empty">暂无可分析的爆发药数据；需要 v4 施法缓存覆盖完整战斗。</div></section>`;
   }

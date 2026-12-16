@@ -28,9 +28,11 @@ from __future__ import annotations
 
 import json
 import statistics
+import threading
+import time
 from dataclasses import dataclass, field
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..models import Character, Fight, FightParticipant, FightPhaseDps, Report, RosterAssignment
@@ -124,7 +126,55 @@ def collect_pull_casts(db: Session, project_id: int, phase: int | None = None,
     """收集项目缓存里的 v4 施法数据；phase=None 时收集全部阶段（爆发药用）。
 
     ``range_code``：all/week/2weeks/30d，先按「最后一场战斗」基准滤把数再计算。
+
+    带进程内缓存：DPS 页一次打开会并发打 gcd/gaps/potions 三个端点，逐个
+    重查库 + 解析 casts_json 是首屏 2-3 秒的主要来源。失效信号 = fights/phase
+    行/报告修订（fpd 的 MAX(fetched_at) 覆盖补缺 Casts 的原位 update）；
+    名册/项目设置等低频变更由 TTL 兜底。PullCasts 只读共享，调用方不得修改。
     """
+    key = (int(project_id), None if phase is None else int(phase), str(range_code))
+    revision = _collect_revision(db, int(project_id))
+    now = time.monotonic()
+    with _collect_cache_lock:
+        hit = _collect_cache.get(key)
+        if hit is not None and hit[0] == revision \
+                and now - hit[1] < _COLLECT_CACHE_TTL:
+            return hit[2]
+    pulls = _collect_pull_casts_impl(db, project_id, phase=phase,
+                                     range_code=range_code)
+    with _collect_cache_lock:
+        while len(_collect_cache) >= _COLLECT_CACHE_MAX:
+            _collect_cache.pop(next(iter(_collect_cache)))
+        _collect_cache[key] = (revision, now, pulls)
+    return pulls
+
+
+_collect_cache: dict = {}
+_collect_cache_lock = threading.Lock()
+_COLLECT_CACHE_MAX = 8
+_COLLECT_CACHE_TTL = 120.0
+
+
+def _collect_revision(db: Session, project_id: int) -> tuple:
+    """廉价失效信号：任一缓存来源变化都返回不同元组（见 collect_pull_casts）。"""
+    f_count, f_max = db.execute(
+        select(func.count(Fight.id), func.max(Fight.start_at)).where(
+            Fight.project_id == project_id, Fight.is_trash == 0)).one()
+    fight_ids = select(Fight.id).where(
+        Fight.project_id == project_id, Fight.is_trash == 0)
+    p_count, p_max_id, p_max_fetched = db.execute(
+        select(func.count(FightPhaseDps.id), func.max(FightPhaseDps.id),
+               func.max(FightPhaseDps.fetched_at)).where(
+            FightPhaseDps.fight_id.in_(fight_ids))).one()
+    r_max = db.scalar(select(func.max(Report.revision)).where(
+        Report.project_id == project_id))
+    return (int(f_count or 0), int(f_max or 0), int(p_count or 0),
+            int(p_max_id or 0), int(p_max_fetched or 0), int(r_max or 0))
+
+
+def _collect_pull_casts_impl(db: Session, project_id: int,
+                             phase: int | None = None,
+                             range_code: str = "all") -> list[PullCasts]:
     from .encounters import project_encounter_fields
 
     fights = list(db.scalars(
