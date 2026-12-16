@@ -1,6 +1,6 @@
 name: astrbot_plugin_ffxiv_staticparse
 author: GhostFIX
-version: "0.2.0-a"
+version: "0.2.1-a"
 desc: FFXIV 固定队工具：项目 / 名册 / 排班 / FFLogs 进度与 DPS 管理，内嵌网页前端与群命令。
 display_name: FFXIV 固定队工具
 short_desc: FFXIV 固定队进度 / DPS / 排班管理

@@ -85,6 +85,48 @@ query ($code: String!) {
 RATE_LIMIT_QUERY = """
 query { rateLimitData { limitPerHour pointsSpentThisHour pointsResetIn } }"""
 
+# events（dataType: Casts）只取 type=="cast"：即时技能单次 cast 事件；
+# 读条技能 cast 事件 = 读条完成时刻，即 GCD 循环起点（xivanalysis 同口径）。
+CAST_EVENTS_QUERY = """
+query ($code: String!, $start: Float!, $end: Float!, $filter: String!) {
+  reportData {
+    report(code: $code) {
+      events(startTime: $start, endTime: $end, dataType: Casts,
+             filterExpression: $filter) {
+        data { timestamp type sourceID abilityGameID }
+        nextPageTimestamp
+      }
+    }
+  }
+}"""
+
+# 单页事件上限保护：正常情况下 FFLogs 每页数千条，分页直到 nextPageTimestamp 为空。
+_CAST_EVENTS_MAX_PAGES = 100
+
+
+def fetch_cast_events(client: "FflogsClient", code: str, start: float, end: float,
+                      filter_expression: str = 'type="cast"') -> list[dict]:
+    """拉取 [start, end]（报告绝对时间，毫秒）内的 cast 事件流，自动分页。
+
+    返回原始事件字典列表（timestamp / sourceID / abilityGameID 等）。
+    """
+    events: list[dict] = []
+    cursor = float(start)
+    for _ in range(_CAST_EVENTS_MAX_PAGES):
+        data = client.query(CAST_EVENTS_QUERY, {
+            "code": code, "start": cursor, "end": float(end),
+            "filter": filter_expression,
+        })
+        report = ((data.get("reportData") or {}).get("report")) or {}
+        page = report.get("events") or {}
+        batch = page.get("data") or []
+        events.extend(item for item in batch if isinstance(item, dict))
+        nxt = page.get("nextPageTimestamp")
+        if not nxt or not batch:
+            break
+        cursor = float(nxt)
+    return events
+
 
 class FflogsClient:
     def __init__(self, host: str = "cn", client_id: str | None = None,

@@ -138,3 +138,11 @@ Chromium 未安装时降级为纯文字，文字版只列班次时间、不含�
 ## 许可
 
 基于 FFXIVStaticParse 0.2.0 构建，详见 `LICENSE` / `NOTICE.md`。
+
+### 第三方致谢
+
+- [xivanalysis](https://github.com/xivanalysis/xivanalysis)（MIT License）：二期施法分析的
+  设计参照——GCD 覆盖/断档（AlwaysBeCasting）的分析思路、爆发药窗口（Tincture /
+  ActionWindow）的轴展示形态（紧凑施法序列条，GCD 大图标 + 能力技小图标）。本插件的
+  实现为独立代码，未直接复制其源码；xivanalysis 源码版权声明归其作者所有，见
+  [xivanalysis LICENSE](https://github.com/xivanalysis/xivanalysis/blob/main/LICENCE)。

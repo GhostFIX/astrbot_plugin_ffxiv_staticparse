@@ -329,10 +329,75 @@ class Commands:
         identity = self._resolve_identity(project_id, identity_token)
         if phase is None:
             phase = self._default_phase(project_id)
-        query = {"project": project_id, "phase": phase, "metric": metric or "ndps",
+        if metric is None:
+            # 未显式指定口径：用项目默认（面板项目设置里可改；未设置 = ndps）。
+            from ..ffxivsp.core.db import SessionLocal
+            from ..ffxivsp.services.prefs import get_dps_metric
+            with SessionLocal() as db:
+                metric = get_dps_metric(db, project_id)
+        query = {"project": project_id, "phase": phase, "metric": metric,
                  "identity": identity}
         # DPS 命令规格：渲染失败直接报错（图表无法纯文字表示）
         return await self._render_or_raise("dps", query)
+
+    # ---------------- 施法分析 ----------------
+
+    async def casts(self, umo: str, args: list[str]) -> bytes:
+        """FF14固定队施法 <身份/位置> [分P] [技能名/GCD/爆发药] [项目id]。"""
+        if not args:
+            raise CommandError("用法：FF14固定队施法 <身份/位置> [分P] [技能名] [项目id]。"
+                               "技能名省略 = 施法概览；「GCD」= GCD 利用率；「爆发药」= 药窗轴对比。")
+        identity_token = args[0]
+        rest = args[1:]
+
+        phase = None
+        pid_token = None
+        skill_tokens: list[str] = []
+        for token in list(rest):
+            match = re.fullmatch(r"[Pp](\d{1,2})", token)
+            if match:
+                phase = int(match.group(1))
+                rest.remove(token)
+                continue
+            if PID_RE.match(token):
+                pid_token = token
+                rest.remove(token)
+                continue
+        skill_tokens = rest
+        skill_name = "".join(skill_tokens).strip()
+
+        project, _ = self.resolve_project([pid_token] if pid_token else [], umo)
+        project_id = int(project["id"])
+        identity = self._resolve_identity(project_id, identity_token)
+
+        query: dict = {"project": project_id, "identity": identity}
+        if skill_name.upper() == "GCD":
+            if phase is None:
+                phase = self._default_phase(project_id)
+            query.update({"phase": phase, "mode": "gcd"})
+            return await self._render_or_raise("casts", query)
+        if skill_name in ("爆发药", "药"):
+            query.update({"mode": "potion"})
+            return await self._render_or_raise("casts", query)
+        if not skill_name:
+            if phase is None:
+                phase = self._default_phase(project_id)
+            query.update({"phase": phase})
+            return await self._render_or_raise("casts", query)
+
+        # 技能名 → action_id（本地技能包精确匹配）
+        from ..ffxivsp.services import skilldb
+        hits = skilldb.find_by_name(skill_name)
+        if not hits:
+            raise CommandError(f"技能库中找不到「{skill_name}」。可试：GCD / 爆发药，或核对技能全名。")
+        action_ids = {int(h["action_id"]) for h in hits}
+        if len(action_ids) > 1:
+            names = "、".join(sorted({str(h.get("class_job_name") or h.get("class_job") or "?") for h in hits}))
+            raise CommandError(f"「{skill_name}」对应多个技能（{names}），请换用更精确的名称。")
+        if phase is None:
+            phase = self._default_phase(project_id)
+        query.update({"phase": phase, "mode": "skill", "action_id": sorted(action_ids)[0]})
+        return await self._render_or_raise("casts", query)
 
     # ---------------- 排班 ----------------
 

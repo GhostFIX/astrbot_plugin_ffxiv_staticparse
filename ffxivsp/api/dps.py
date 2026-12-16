@@ -16,6 +16,7 @@ from ..services.dps import (
 from ..services.encounters import project_encounter_fields
 from ..services.fflogs import make_client
 from ..services.phase import phase_stats
+from ..services.prefs import get_dps_metric
 from ..services.tasks import (
     get_job, list_jobs, start_dps_casts_job, start_dps_sync_job,
 )
@@ -34,7 +35,8 @@ def _running_job(project_id: int, *kinds: str) -> dict | None:
                  and job.get("status") == "running"), None)
 
 
-def _points_precheck(db: Session, planned_calls: int) -> None:
+def _points_precheck(db: Session, planned_calls: int,
+                     points_per_call: float = 1.5) -> None:
     """开任务前检查账户点数；拿不到 rateLimit 时不阻塞（后台仍会处理 429）。"""
     if planned_calls <= 0:
         return
@@ -48,7 +50,7 @@ def _points_precheck(db: Session, planned_calls: int) -> None:
         spent = float(info.get("pointsSpentThisHour") or 0)
     except (TypeError, ValueError):
         return
-    needed = planned_calls * 1.5
+    needed = planned_calls * points_per_call
     if limit > 0 and spent + needed > limit * 0.8:
         raise HTTPException(
             status_code=409,
@@ -69,11 +71,14 @@ def _phase_entries(db: Session, project_id: int) -> list[dict]:
 
 @router.get("/projects/{project_id}/dps")
 def get_dps(project_id: int, request: Request, phase: int = Query(1, ge=1, le=50),
-            metric: str = Query("ndps"), actor_id: int | None = None,
+            metric: str = Query(""), actor_id: int | None = None,
             identity: str | None = None,
             db: Session = Depends(get_db)) -> dict:
     project = project_or_404(db, project_id)
     ensure_project_access(request, db, project)
+    if not metric:
+        # 未显式指定：回落到项目默认口径（未设置 = ndps）。
+        metric = get_dps_metric(db, project_id)
     if metric not in METRICS:
         raise HTTPException(status_code=422, detail="口径不合法")
     phases = _phase_entries(db, project_id)
@@ -113,6 +118,8 @@ def get_dps(project_id: int, request: Request, phase: int = Query(1, ge=1, le=50
     return {
         **data,
         "project_name": project.name,
+        # 生效的项目默认口径，供前端初始化口径选择器。
+        "dps_metric": get_dps_metric(db, project_id),
         "phase_label": current.get("phase_label"),
         "phase_name": current.get("phase_name"),
         "phases": phase_stats,
@@ -142,7 +149,9 @@ def sync_dps(project_id: int, body: DpsSyncIn,
     groups = group_missing_by_fight(missing)
     take = groups[:max(1, min(200, int(body.limit or 50)))]
     planned_calls = sum(len(windows) for _, windows in take)
-    _points_precheck(db, planned_calls)
+    # DPS 表 ~1.5 点/窗口；include_casts 另拉 events 流，约 +3 点/窗口。
+    per_call = 1.5 + (3.0 if body.include_casts else 0.0)
+    _points_precheck(db, planned_calls, points_per_call=per_call)
     job = start_dps_sync_job(project_id, phase=body.phase, limit=body.limit,
                              include_casts=body.include_casts)
     return {"ok": True, "job": job, "missing": len(missing), "pulls": len(groups),
@@ -164,7 +173,8 @@ def sync_dps_casts(project_id: int, body: DpsCastsIn,
     groups = group_cast_rows_by_fight(missing)
     take = groups[:max(1, min(200, int(body.limit or 50)))]
     planned_calls = sum(len(rows) for _, rows in take)
-    _points_precheck(db, planned_calls)
+    # events 流比 tables 贵：约 3 点/阶段行（分页另计）。
+    _points_precheck(db, planned_calls, points_per_call=3.0)
     job = start_dps_casts_job(project_id, phase=body.phase, limit=body.limit)
     return {"ok": True, "job": job, "missing": len(missing), "pulls": len(groups),
             "planned_calls": planned_calls}

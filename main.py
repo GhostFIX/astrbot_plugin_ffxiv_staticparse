@@ -449,6 +449,18 @@ class FFXIVStaticParsePlugin(Star):
             return
         yield event.chain_result([Image(file=self._save_png(image))])
 
+    @filter.command("FF14固定队施法")
+    async def cmd_casts(self, event: AstrMessageEvent):
+        try:
+            image = await self.commands.casts(self._umo(event), self._args(event))
+        except CommandError as exc:
+            yield event.plain_result(f"施法失败：{exc}")
+            return
+        except RuntimeError as exc:
+            yield event.plain_result(f"施法出图失败：{exc}")
+            return
+        yield event.chain_result([Image(file=self._save_png(image))])
+
     @filter.command("FF14固定队排班")
     async def cmd_schedule(self, event: AstrMessageEvent):
         try:

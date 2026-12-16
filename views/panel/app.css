@@ -1921,6 +1921,8 @@ button.kanban-att-count:hover { background: var(--panel2); }
 }
 .dps-ability:hover { background: var(--panel2); }
 .dps-ability.selected { border-color: rgba(232,115,74,.55); background: rgba(232,115,74,.08); }
+.dps-ability.potion { margin-top: 6px; border-top: 1px dashed var(--border); border-radius: 0 0 7px 7px; }
+.dps-ability.potion:hover { background: var(--panel2); }
 .dps-ability b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
 .dps-ability span { font-size: 11.5px; color: var(--dim); text-align: right; font-variant-numeric: tabular-nums; }
 .dps-skill-ico { width: 20px; height: 20px; border-radius: 4px; display: block; }
@@ -2050,3 +2052,138 @@ button.kanban-att-count:hover { background: var(--panel2); }
 @media (max-width: 980px) {
   .dps-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* ---------------------------------------------------------------------------
+ * 二期施法分析：GCD 徽标 / 断档热图 / 爆发药（战斗级）
+ * ------------------------------------------------------------------------- */
+
+.dps-gcd-badge {
+  display: inline-block; padding: 2px 10px; border-radius: 999px;
+  font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums;
+  color: var(--yellow); border: 1px solid rgba(216, 178, 92, .55);
+  background: rgba(216, 178, 92, .12); white-space: nowrap;
+}
+.dps-gcd-ico {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; border-radius: 5px; font-size: 11px; font-weight: 800;
+  color: var(--yellow); border: 1px solid rgba(216, 178, 92, .55);
+  background: rgba(216, 178, 92, .12);
+}
+.dps-ability.gcd .dps-gcd-ico { grid-column: 1; }
+.dps-cast-foot { margin-top: 4px; min-height: 16px; }
+.dps-cast-chart .dps-dot.lowest { fill: none; stroke: var(--red); stroke-width: 2; }
+
+/* 断档对比热图 */
+.dps-gaps-card { margin-top: 14px; }
+.dps-gaps-alerts { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+.dps-gaps-alert {
+  display: flex; gap: 8px; align-items: baseline; font-size: 12.5px; line-height: 1.6;
+  padding: 6px 10px; border-radius: 8px;
+  background: rgba(216, 178, 92, .08); border: 1px solid rgba(216, 178, 92, .3);
+}
+.dps-gaps-alert .badge { flex: 0 0 auto; }
+.dps-gaps-grid { display: grid; gap: 3px; align-items: stretch; }
+.dps-gaps-corner { font-size: 11px; align-self: end; padding-bottom: 4px; }
+.dps-gaps-head {
+  display: flex; flex-direction: column; align-items: center; gap: 1px;
+  font-size: 11.5px; padding-bottom: 4px; min-width: 0;
+}
+.dps-gaps-head b { color: var(--accent2); }
+.dps-gaps-head small {
+  color: var(--dim); font-size: 10.5px; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.dps-gaps-label {
+  display: flex; align-items: center; gap: 4px; justify-content: flex-end;
+  font-size: 11px; color: var(--dim); padding-right: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.dps-gaps-mech { font-style: normal; color: var(--blue); font-size: 10px; }
+.dps-gaps-cell {
+  display: flex; align-items: center; justify-content: center;
+  min-height: 26px; border-radius: 5px; font-size: 11.5px; font-weight: 600;
+  font-variant-numeric: tabular-nums; color: #20232a;
+  background: var(--panel2);
+}
+.dps-gaps-cell.on { background: rgba(216, 178, 92, var(--gaps-a, .3)); }
+.dps-gaps-cell.alert { outline: 2px solid var(--yellow); outline-offset: -1px; }
+.dps-gaps-cell.mech { opacity: .55; }
+.dps-gaps-legend { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 10px; font-size: 11px; }
+.dps-gaps-swatch {
+  display: inline-block; width: 12px; height: 12px; border-radius: 3px;
+  background: rgba(216, 178, 92, .65); vertical-align: -2px; margin-right: 4px;
+}
+.dps-gaps-swatch.alert { background: transparent; outline: 2px solid var(--yellow); }
+
+/* 爆发药（战斗级） */
+.dps-potion-card { margin-top: 14px; }
+.dps-pot-table-wrap { overflow-x: auto; margin-bottom: 12px; }
+.dps-pot-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.dps-pot-table th, .dps-pot-table td {
+  text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--border);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.dps-pot-table th { color: var(--dim); font-size: 11.5px; font-weight: 600; }
+.dps-pot-row { cursor: pointer; }
+.dps-pot-row:hover { background: var(--panel2); }
+.dps-pot-row.selected { background: rgba(232, 115, 74, .08); }
+.dps-pot-detail { display: flex; flex-direction: column; gap: 10px; }
+.dps-pot-head { display: flex; align-items: baseline; gap: 10px; font-size: 13.5px; }
+.dps-pot-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.dps-pot-chip {
+  padding: 4px 12px; border-radius: 999px; font-size: 12px; cursor: pointer;
+  color: var(--text); background: var(--panel2); border: 1px solid var(--border);
+}
+.dps-pot-chip:hover { border-color: var(--accent); }
+.dps-pot-chip.active { color: var(--accent2); border-color: var(--accent); background: rgba(232, 115, 74, .12); }
+
+.dps-axis-box {
+  border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.dps-axis-box-head { font-size: 11.5px; }
+.dps-axis-card { display: flex; flex-direction: column; gap: 4px; }
+.dps-axis-card-head { display: flex; align-items: baseline; gap: 10px; font-size: 13px; }
+.dps-axis-card-sub { font-size: 11.5px; }
+.dps-axis-counts { font-size: 11.5px; line-height: 1.6; }
+.dps-axis-strip {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 2px;
+  padding: 6px 8px; border-radius: 6px; background: var(--panel2);
+  min-height: 40px;
+}
+.dps-axis-ico { border-radius: 5px; display: inline-block; flex: 0 0 auto; }
+.dps-axis-ico.lg { width: 30px; height: 30px; }
+.dps-axis-ico.sm { width: 18px; height: 18px; }
+.dps-axis-ico.potion { width: 22px; height: 22px; margin-right: 4px; }
+.dps-axis-ico.placeholder { background: var(--panel); border: 1px dashed var(--border); }
+.dps-axis-ogcd {
+  display: inline-flex; align-items: center; justify-content: center;
+  gap: 2px; width: 44px; flex: 0 0 auto;
+}
+.dps-axis-trunc {
+  margin-left: 6px; padding: 2px 8px; border-radius: 999px; font-size: 11px;
+  color: var(--dim); background: var(--panel); border: 1px dashed var(--border);
+}
+
+.dps-pot-wins { display: flex; flex-direction: column; }
+.dps-pot-wins-head, .dps-pot-win-row {
+  display: grid; grid-template-columns: minmax(0, 1.2fr) .7fr 1fr 1fr .8fr .6fr 16px;
+  gap: 8px; align-items: center; width: 100%; text-align: left;
+  padding: 5px 8px; font-size: 12.5px; font-variant-numeric: tabular-nums;
+}
+.dps-pot-wins-head { color: var(--dim); font-size: 11.5px; border-bottom: 1px solid var(--border); }
+.dps-pot-win-row {
+  background: none; border: none; border-bottom: 1px solid var(--border);
+  color: var(--text); cursor: pointer; font-family: inherit;
+}
+.dps-pot-win-row:hover { background: var(--panel2); }
+.dps-pot-win-label { font-weight: 600; }
+.dps-pot-win-caret { color: var(--dim); font-size: 10px; }
+.dps-kill { color: var(--green); }
+.dps-wipe { color: var(--yellow); }
+.dps-pot-win-body {
+  padding: 8px 10px 10px; border-bottom: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.dps-pot-win-body[hidden] { display: none; }
+.dps-potion-note { margin-top: 10px; line-height: 1.7; }

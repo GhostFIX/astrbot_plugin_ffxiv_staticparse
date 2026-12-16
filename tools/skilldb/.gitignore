@@ -1,0 +1,4 @@
+# Downloaded source CSVs (reproducible from the pinned tags in import_skills.py)
+cache/
+cache-*.csv
+__pycache__/

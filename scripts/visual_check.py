@@ -1,8 +1,15 @@
 """目视检查：真实 uvicorn 实例 + 合成数据 + Playwright 截图。
 
-覆盖 6 个出图页（help/intro/overview/dps/schedule/progress）与前端 SPA
-（首页项目卡 /p/{id}?tab=settings /p/{id}?tab=kanban），PNG 落盘后由人工
+覆盖出图页（help/intro/overview/dps/schedule/progress）与前端 SPA
+（#/manage 与 #/p/{id}?tab=settings|kanban|roster|dps），PNG 落盘后由人工
 （或 ReadMediaFile）逐张核对。渲染页失败信号 = 窗口.__render_error。
+
+SPA 由 AstrBot Dashboard 托管、数据走视图桥，独立冒烟里这两样都没有：脚本
+自行补了「面板目录兜底 + index.html 回落」的静态托管，并给 Playwright 注入
+直连本服务的桥垫片（window.AstrBotPluginView）。夹具里 MT 带两种爆发药
+（验证施法列表道具行与图标）、疾风在第 6 场以未登记的 RPR 身份参战
+（验证名册「未登记 ×N」徽标）、项目默认口径设为 rdps（验证设置页回显与
+DPS 页默认口径）。
 
 运行（venv python）：
   FFXIVSP_SMOKE_DIR=<可写目录> [FFXIVSP_VISUAL_OUT=<截图目录>] python scripts/visual_check.py
@@ -25,6 +32,13 @@ base = Path(os.environ.get("FFXIVSP_SMOKE_DIR") or ".").resolve()
 work = base / "visual"
 shutil.rmtree(work, ignore_errors=True)
 (work / "instance").mkdir(parents=True, exist_ok=True)
+
+# /skill-icons 挂载在 ffxivsp.main 导入时按实例 data_dir/skills/icons 判定；
+# 冒烟实例是空目录，这里把仓库自带的技能包（含 items.json 与图标）复制进去，
+# 让施法列表 / 爆发药行的图标在截图里真实可见。
+REPO_SKILLS = Path(__file__).resolve().parent.parent / "data" / "skills"
+if REPO_SKILLS.exists():
+    shutil.copytree(REPO_SKILLS, work / "instance" / "skills", dirs_exist_ok=True)
 out = Path(os.environ.get("FFXIVSP_VISUAL_OUT") or (work / "shots"))
 out.mkdir(parents=True, exist_ok=True)
 
@@ -39,8 +53,24 @@ PORT = 6197
 config.configure(data_dir=str(work / "instance"), watch_interval_minutes=0)
 
 import uvicorn  # noqa: E402
+from fastapi.responses import FileResponse  # noqa: E402
 
 from ffxivsp.main import app  # noqa: E402
+
+# SPA 正式由 AstrBot Dashboard 托管，本服务不挂 /；冒烟要目视面板页，这里补
+# 一个只用于截图的兜底：面板目录内的真实文件直出，其余路径回落 index.html
+# （等价 Dashboard 的托管行为）。必须注册在 API 路由与 /static /render
+# /skill-icons 挂载之后（本脚本在 import app 之后追加，天然满足），才不会抢
+# 它们的匹配。
+PANEL_DIR = Path(__file__).resolve().parent.parent / "views" / "panel"
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def _spa_fallback(full_path: str):
+    candidate = (PANEL_DIR / full_path).resolve()
+    if full_path and candidate.is_file() and candidate.is_relative_to(PANEL_DIR):
+        return FileResponse(candidate)
+    return FileResponse(PANEL_DIR / "index.html")
 
 server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=PORT, log_level="error"))
 threading.Thread(target=lambda: asyncio.run(server.serve()), daemon=True).start()
@@ -63,6 +93,7 @@ from ffxivsp.models import (  # noqa: E402
 )
 from ffxivsp.services.dps import usable_windows  # noqa: E402
 from ffxivsp.services.pidgen import generate_unique_pid  # noqa: E402
+from ffxivsp.services.prefs import set_dps_metric  # noqa: E402
 
 TZ = timezone(timedelta(hours=8))  # Asia/Hong_Kong
 
@@ -102,6 +133,112 @@ PHASE_META_FIGHT = json.dumps(PHASE_ENTRIES, ensure_ascii=False, separators=(","
 PHASE_META_REPORT = json.dumps(
     {str(ENCOUNTER_ID): PHASE_ENTRIES}, ensure_ascii=False, separators=(",", ":"))
 
+# 施法夹具 v4：真实技能 + (t, id) 时间流（fight 相对毫秒）。GCD 每 2.5s 一个、
+# 每 4 个插一个能力技；全员 P2 固定时刻喝爆发药（MT 击杀把 P4 再喝一瓶，奇数把
+# 换 3级意力之宝药凑多道具明细）；D2 疾风 P3 固定时段在 4/6 把中断档（验证断档
+# 对比提醒）；P4 全团集体断档（验证机制行）。
+_SKILL_ROWS = json.loads(
+    (REPO_SKILLS / "100" / "skills.json").read_text(encoding="utf-8"))
+_SKILL_ROWS = _SKILL_ROWS.get("skills", _SKILL_ROWS)
+_ITEMS = json.loads((REPO_SKILLS / "items.json").read_text(encoding="utf-8"))
+_ITEMS = _ITEMS.get("items", _ITEMS)
+POTION_MAIN = {"id": 44157, "name": "刚力之宝药"}   # 100 级力量爆发药
+POTION_SUB = {"id": 45999, "name": "3级意力之宝药"}
+_NAME_BY_ID = {int(r["action_id"]): str(r["name"]) for r in _SKILL_ROWS}
+_NAME_BY_ID.update({int(i["item_id"]): str(i["name"]) for i in _ITEMS})
+_GCD_ROWS: dict[str, list] = {}
+_OGCD_ROWS: dict[str, list] = {}
+for _r in _SKILL_ROWS:
+    if _r.get("is_pvp"):
+        continue
+    _job, _cat = _r.get("class_job"), _r.get("action_category")
+    if _cat in (2, 3):
+        _GCD_ROWS.setdefault(_job, []).append(_r)
+    elif _cat == 4:
+        _OGCD_ROWS.setdefault(_job, []).append(_r)
+
+GCD_CYCLE_MS = 2500
+D2_INDEX = 5                     # 疾风（NIN）
+GAP_PULLS = (1, 2, 3, 5)         # 这几把 D2 在 P3 断档 → 触发断档对比提醒
+MECH_PULLS = (1, 2, 3)           # 这几把全团 P4 集体断档 → 机制行
+
+
+def _potion_id_for(index: int, ext_id: int) -> int:
+    return POTION_SUB["id"] if (index == 0 and ext_id % 2 == 1) else POTION_MAIN["id"]
+
+
+def _gen_log(index: int, job: str, ext_id: int, is_kill: bool,
+             windows: list) -> list:
+    """windows: [(phase, start_ms, end_ms)]（fight 相对）。返回 [(ms, id)]。"""
+    events: list = []
+    # 每职业只取前几个技能循环，次数集中（真实循环的近似），避免摊到全技能表。
+    gcd_rows = (_GCD_ROWS.get(job) or [])[:3]
+    ogcd_rows = (_OGCD_ROWS.get(job) or [])[:4]
+    potion_id = _potion_id_for(index, ext_id)
+    gi = 0
+    for phase, w_start, w_end in windows:
+        t = w_start + 3000
+        potion_at = w_start + 8000 if phase == 2 else None
+        while t < w_end - 2000:
+            if potion_at is not None and abs(t - potion_at) < GCD_CYCLE_MS:
+                events.append((potion_at, potion_id))
+                potion_at = None
+                continue
+            # D2 个人断档：P3 开始后 32~41 秒无 GCD（gap 起点落 +0:30 桶）
+            if (index == D2_INDEX and phase == 3 and ext_id in GAP_PULLS
+                    and w_start + 32000 <= t < w_start + 41000):
+                t = w_start + 41000
+                continue
+            # 全团机制断档：P4 开始后 60~69 秒（全演员同桶 → 机制行）
+            if (phase == 4 and ext_id in MECH_PULLS
+                    and w_start + 60000 <= t < w_start + 69000):
+                t = w_start + 69000
+                continue
+            if gcd_rows:
+                events.append((t, int(gcd_rows[gi % len(gcd_rows)]["action_id"])))
+                gi += 1
+                if gi % 4 == 0 and ogcd_rows:
+                    events.append(
+                        (t + 800, int(ogcd_rows[gi % len(ogcd_rows)]["action_id"])))
+            t += GCD_CYCLE_MS
+        # MT 击杀把 P4 再喝一瓶（第二药窗组）
+        if index == 0 and is_kill and phase == 4:
+            events.append((w_start + 10000, potion_id))
+    events.sort(key=lambda e: e[0])
+    return events
+
+
+def fixture_casts(ext_id: int, actor_base: int, is_kill: bool,
+                  transitions: list, dur_ms: int) -> dict:
+    """返回 {phase: v4 casts_dict}；含 __log 时间流与按窗口统计的 abilities。"""
+    starts = [(1, 0)] + [(int(pid), int(st)) for pid, st in transitions]
+    windows = [(pid, st, starts[n + 1][1] if n + 1 < len(starts) else dur_ms)
+               for n, (pid, st) in enumerate(starts)]
+    logs = {str(actor_base + n): _gen_log(n, job, ext_id, is_kill, windows)
+            for n, (_name, _srv, job, _pos) in enumerate(ROSTER)}
+    out = {}
+    for phase, w_start, w_end in windows:
+        casts: dict = {"__v": 4}
+        # __log 与生产缓存同形态：只含本窗口事件（P1 带 12s 前探，倒数喝药可归入）。
+        log_start = -12000 if phase == 1 else w_start
+        for akey, events in logs.items():
+            counts: dict[int, dict] = {}
+            for t, aid in events:
+                if not (w_start <= t < w_end):
+                    continue
+                counts.setdefault(aid, 0)
+                counts[aid] += 1
+            rows = [{"id": aid, "name": _NAME_BY_ID.get(aid, f"#{aid}"),
+                     "casts": n,
+                     "consumable": aid in (POTION_MAIN["id"], POTION_SUB["id"])}
+                    for aid, n in counts.items()]
+            casts[akey] = sorted(rows, key=lambda item: (-int(item["casts"]), str(item["name"])))
+        casts["__log"] = {akey: [e for e in events if log_start <= e[0] < w_end]
+                          for akey, events in logs.items()}
+        out[phase] = casts
+    return out
+
+
 # (外部 fight_id, 开始(local), dur_ms, transitions[(phase_id, start)], last_phase, is_kill, fight_pct)
 today = datetime.now(TZ).date()
 d0 = today - timedelta(days=2)
@@ -110,7 +247,7 @@ FIGHTS = [
     (1, local(d0.year, d0.month, d0.day, 21, 5), 420000,
      [(2, 120000), (3, 240000), (4, 330000)], 4, 1, 100.0),
     (2, local(d0.year, d0.month, d0.day, 21, 55), 300000,
-     [(2, 115000), (3, 235000)], 3, 0, 34.2),
+     [(2, 115000), (3, 235000), (4, 290000)], 4, 0, 12.5),
     (3, local(d1.year, d1.month, d1.day, 21, 2), 415000,
      [(2, 110000), (3, 230000), (4, 320000)], 4, 1, 100.0),
     (4, local(d1.year, d1.month, d1.day, 21, 45), 260000,
@@ -189,6 +326,7 @@ with SessionLocal() as db:
 
         actor = 100 * ext_id
         windows = usable_windows(fight)
+        fight_casts = fixture_casts(ext_id, actor, bool(is_kill), transitions, dur)
         for window in windows:
             players = []
             for index, ((name, srv, job, pos), char) in enumerate(zip(ROSTER, chars)):
@@ -212,7 +350,8 @@ with SessionLocal() as db:
                 window_ms=window.window_ms, downtime_ms=0,
                 team_damage=round(sum(p["n"] for p in players), 1),
                 players_json=json.dumps(players, ensure_ascii=False, separators=(",", ":")),
-                casts_json='{"__v":2}',
+                casts_json=json.dumps(fight_casts[int(window.phase)], ensure_ascii=False,
+                                      separators=(",", ":")),
                 report_revision=1))
         for index, ((name, srv, job, pos), char) in enumerate(zip(ROSTER, chars)):
             db.add(FightParticipant(
@@ -221,10 +360,23 @@ with SessionLocal() as db:
                 role=("tank" if pos in ("MT", "ST") else
                       "healer" if pos in ("H1", "H2") else "dps"),
                 matched_by="link", is_guest=0))
+        if ext_id == 6:
+            # 替补身份：疾风第 6 场以 RPR 参战（名册只登记了 NIN 身份），
+            # 该场严格匹配落不到任何 assignment，用于名册页「未登记 ×N」徽标。
+            db.add(FightParticipant(
+                fight_id=fight.id, actor_id=699, character_id=chars[5].id,
+                name_snapshot="疾风", server_snapshot="太阳海岸", job="RPR",
+                role="dps", matched_by="link", is_guest=0))
+    # 项目默认口径设为 rdps：验证设置页下拉回显与 DPS 页默认口径回落。
+    set_dps_metric(db, project.id, "rdps")
     db.commit()
     PID = project.pid
     PROJ_ID = project.id
     MT_CID = chars[0].id
+    D2_CID = chars[5].id
+
+# MT（PLD）的首个 GCD 技能 id，供施法分析出图页单技能模式使用。
+MT_GCD_ID = int((_GCD_ROWS.get("PLD") or [{}])[0].get("action_id") or 0)
 
 # 本周 / 下周班次（本地周一为一周之始，与 schedule 出图页同口径）。
 monday = today - timedelta(days=today.weekday())
@@ -253,13 +405,48 @@ RENDER_PAGES = [
     ("overview", f"{BASE_URL}/render/overview.html?project={PROJ_ID}", 760),
     ("dps", f"{BASE_URL}/render/dps.html?project={PROJ_ID}&phase=2&metric=rdps", 760),
     ("dps_identity", f"{BASE_URL}/render/dps.html?project={PROJ_ID}&phase=4&metric=ndps&identity=c:{MT_CID}", 760),
+    ("casts_gcd", f"{BASE_URL}/render/casts.html?project={PROJ_ID}&phase=3&identity=c:{MT_CID}&mode=gcd", 900),
+    ("casts_gcd_d2", f"{BASE_URL}/render/casts.html?project={PROJ_ID}&phase=3&identity=c:{D2_CID}&mode=gcd", 900),
+    ("casts_skill", f"{BASE_URL}/render/casts.html?project={PROJ_ID}&phase=2&identity=c:{MT_CID}&mode=skill&action_id={MT_GCD_ID}", 900),
+    ("casts_potion", f"{BASE_URL}/render/casts.html?project={PROJ_ID}&identity=c:{MT_CID}&mode=potion", 900),
     ("schedule", f"{BASE_URL}/render/schedule.html?project={PROJ_ID}", 760),
     ("progress", f"{BASE_URL}/render/progress.html?project={PROJ_ID}", 760),
 ]
+# SPA 数据走 AstrBot 视图桥（window.AstrBotPluginView.apiPost），独立冒烟没有
+# Dashboard，这里注入一个直连本服务的桥垫片；路由在 location.hash 里，所以
+# 目标地址用 /#/p/{id}?tab=... 形式。
+BRIDGE_JS = """
+window.AstrBotPluginView = {
+  ready: () => Promise.resolve(),
+  apiPost: async (tunnel, args) => {
+    const { method = "GET", path = "/", query = {}, body = null } = args || {};
+    const url = new URL("/api/v1" + path, location.origin);
+    for (const [k, v] of Object.entries(query || {})) {
+      if (Array.isArray(v)) v.forEach((x) => url.searchParams.append(k, x));
+      else if (v !== undefined && v !== null) url.searchParams.set(k, v);
+    }
+    const res = await fetch(url.toString(), {
+      method,
+      headers: body != null ? { "Content-Type": "application/json" } : undefined,
+      body: body != null ? JSON.stringify(body) : undefined,
+    });
+    let data = null;
+    try { data = await res.json(); } catch { data = null; }
+    if (!res.ok) {
+      const detail = data && data.detail ? data.detail : res.statusText;
+      throw new Error("[" + res.status + "] " + detail);
+    }
+    return data;
+  },
+};
+"""
+
 SPA_PAGES = [
-    ("spa_home", f"{BASE_URL}/", 1366),
-    ("spa_settings", f"{BASE_URL}/p/{PROJ_ID}?tab=settings", 1366),
-    ("spa_kanban", f"{BASE_URL}/p/{PROJ_ID}?tab=kanban", 1366),
+    ("spa_home", f"{BASE_URL}/#/manage", 1366),
+    ("spa_settings", f"{BASE_URL}/#/p/{PROJ_ID}?tab=settings", 1366),
+    ("spa_kanban", f"{BASE_URL}/#/p/{PROJ_ID}?tab=kanban", 1366),
+    ("spa_roster", f"{BASE_URL}/#/p/{PROJ_ID}?tab=roster", 1366),
+    ("spa_dps", f"{BASE_URL}/#/p/{PROJ_ID}?tab=dps", 1366),
 ]
 
 results = []
@@ -288,7 +475,9 @@ try:
         finally:
             page.close()
     for name, url, width in SPA_PAGES:
-        page = browser.new_page(viewport={"width": width, "height": 1500})
+        context = browser.new_context(viewport={"width": width, "height": 1500})
+        context.add_init_script(BRIDGE_JS)
+        page = context.new_page()
         errors = []
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
@@ -305,7 +494,7 @@ try:
             print(f"[shot] {name}: FAILED {exc} console={errors[:3]}")
             results.append((name, f"FAILED {exc}"))
         finally:
-            page.close()
+            context.close()
 finally:
     browser.close()
     pw.stop()

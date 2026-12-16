@@ -4444,6 +4444,8 @@ async function renderSettings(el, project, me, reportPage = 1) {
   const overlapValue = getProjectOverlapDays(prefs, project.id);
   const graceValue = prefs && prefs.schedule_grace_minutes != null
     ? Number(prefs.schedule_grace_minutes) : 30;
+  const dpsMetricValue = prefs && ["ndps", "rdps", "adps"].includes(String(prefs.dps_metric))
+    ? String(prefs.dps_metric) : "ndps";
   const reminderEnabled = !(prefs && prefs.reminder_enabled === false);
   const reminderHours = prefs && Number.isFinite(Number(prefs.reminder_hours_before))
     ? Math.max(1, Math.min(72, Number(prefs.reminder_hours_before))) : 2;
@@ -4578,6 +4580,12 @@ async function renderSettings(el, project, me, reportPage = 1) {
             <input id="timeline-overlap" type="number" min="0" step="1"
               value="${overlapValue}" style="width:120px">
             <span class="muted sm">默认 1；不设上限。同一位置重叠不超过 N 天并道，超过则拆成独立泳道。</span></div>
+          <div class="field" style="margin-top:12px"><label>DPS 默认口径</label>
+            <select id="dps-metric" style="width:120px" ${readOnly ? "disabled" : ""}>
+              ${[["ndps", "nDPS"], ["rdps", "rDPS"], ["adps", "aDPS"]].map(([key, label]) =>
+                `<option value="${key}" ${dpsMetricValue === key ? "selected" : ""}>${label}</option>`).join("")}
+            </select>
+            <span class="muted sm">默认 nDPS；面板 DPS 页与「FF14固定队DPS」命令未指定口径时使用。</span></div>
           <div class="row" style="margin-top:12px">
             <button class="btn primary sm" id="save-advanced">保存高级设置</button>
             <span class="muted sm" id="advanced-note">仅管理员可见</span>
@@ -4744,11 +4752,14 @@ async function renderSettings(el, project, me, reportPage = 1) {
   el.querySelector("#save-advanced").onclick = async () => {
     const overlapInput = el.querySelector("#timeline-overlap");
     const graceInput = el.querySelector("#schedule-grace");
+    const metricSelect = el.querySelector("#dps-metric");
     const button = el.querySelector("#save-advanced");
     if (!overlapInput || !graceInput || !button) return;
     const overlap = normalizeOverlapDays(overlapInput.value);
     const graceRaw = Number(graceInput.value);
     const grace = Number.isFinite(graceRaw) ? Math.max(0, Math.min(180, Math.round(graceRaw))) : 30;
+    const metricRaw = metricSelect ? String(metricSelect.value || "") : "";
+    const metric = ["ndps", "rdps", "adps"].includes(metricRaw) ? metricRaw : "ndps";
     overlapInput.value = String(overlap);
     graceInput.value = String(grace);
     button.disabled = true;
@@ -4756,7 +4767,11 @@ async function renderSettings(el, project, me, reportPage = 1) {
       const saved = await api.savePrefs(project.id, {
         timeline_overlap_days: overlap,
         schedule_grace_minutes: grace,
+        dps_metric: metric,
       });
+      if (prefs && typeof prefs === "object" && saved) {
+        prefs.dps_metric = saved.dps_metric || metric;
+      }
       const nextOverlap = saved && saved.timeline_overlap_days != null
         ? normalizeOverlapDays(saved.timeline_overlap_days) : overlap;
       const nextGrace = saved && saved.schedule_grace_minutes != null

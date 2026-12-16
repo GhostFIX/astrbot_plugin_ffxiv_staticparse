@@ -67,10 +67,11 @@ function metricValue(pull, metric, identityKey) {
 export async function renderDpsPage(el, project, me) {
   if (!state || state.projectId !== project.id) {
     state = {
-      projectId: project.id, phase: 1, metric: "ndps", identity: null,
+      projectId: project.id, phase: 1, metric: null, identity: null,
       data: null, skills: {}, syncLimit: 50, range: "30", castRange: "30",
       abilityKey: null, skillVersion: "", showTeam: true, searchError: "",
-      searchText: "", castAuto: {},
+      searchText: "", castAuto: {}, itemMap: null,
+      gcd: null, gaps: null, potionData: null, potionGroupSel: {},
     };
   }
   el.innerHTML = `<div class="dps-page"><div class="empty">加载 DPS 缓存…</div></div>`;
@@ -80,10 +81,20 @@ export async function renderDpsPage(el, project, me) {
 async function load(el, project, me) {
   const root = el.querySelector(".dps-page") || el;
   try {
-    const query = new URLSearchParams({ phase: String(state.phase), metric: state.metric });
+    const query = new URLSearchParams({ phase: String(state.phase) });
+    // 未点选口径时不传：由后端按项目默认口径解析（dps_metric）。
+    if (state.metric) query.set("metric", state.metric);
     if (state.identity != null) query.set("identity", state.identity);
     const data = await api.get(`/projects/${project.id}/dps?${query.toString()}`);
     state.data = data;
+    if (!state.metric) state.metric = data.dps_metric || "ndps";
+    if (data.potions && (data.potions.items || []).length && !state.itemMap) {
+      try {
+        const ids = data.potions.items.map((item) => item.item_id).join(",");
+        const res = await api.get(`/skills/items/lookup?ids=${ids}`);
+        state.itemMap = new Map((res.items || []).map((row) => [Number(row.item_id), row]));
+      } catch { state.itemMap = new Map(); }
+    }
     if (data.phases && data.phases.length
       && !data.phases.some((p) => p.phase === state.phase)) {
       state.phase = data.phases[0].phase;
@@ -105,6 +116,7 @@ async function load(el, project, me) {
         state.skillVersion = manifest.game_version || "";
       } catch { state.skillVersion = ""; }
     }
+    await loadCastsExtras(project);
     render(el, project, me);
     void ensureCasts(el, project, me);
   } catch (error) {
@@ -114,6 +126,25 @@ async function load(el, project, me) {
 
 function metricInfo() {
   return METRICS.find((m) => m[0] === state.metric) || METRICS[0];
+}
+
+/** 拉二期施法分析数据（全部本地缓存，失败不阻断页面）。 */
+async function loadCastsExtras(project) {
+  const jobs = [];
+  state.gcd = null;
+  if (state.identity) {
+    const query = new URLSearchParams({ phase: String(state.phase), identity: state.identity });
+    jobs.push(api.get(`/projects/${project.id}/casts/gcd?${query.toString()}`)
+      .then((d) => { state.gcd = d; }).catch(() => { state.gcd = null; }));
+  }
+  jobs.push(api.get(`/projects/${project.id}/casts/gaps?phase=${state.phase}`)
+    .then((d) => { state.gaps = d && d.data ? d.data : null; }).catch(() => { state.gaps = null; }));
+  if (!state.potionData) {
+    jobs.push(api.get(`/projects/${project.id}/potions`)
+      .then((d) => { state.potionData = d && d.identities ? d : null; })
+      .catch(() => { state.potionData = null; }));
+  }
+  await Promise.allSettled(jobs);
 }
 
 function teamMinMax(data) {
@@ -131,8 +162,14 @@ function render(el, project, me) {
   const phaseText = phaseLabel(phases, data.phase);
   const player = (data.players || []).find((p) => p.key === state.identity);
   const abilityRows = data.abilities || [];
-  if (!state.abilityKey || !abilityRows.some((row) => row.key === state.abilityKey)) {
-    state.abilityKey = abilityRows.length ? abilityRows[0].key : null;
+  const abilityKeyValid = state.abilityKey === GCD_KEY
+    ? !!state.gcd
+    : state.abilityKey === POTION_KEY
+      ? !!data.potions
+      : abilityRows.some((row) => row.key === state.abilityKey);
+  if (!state.abilityKey || !abilityKeyValid) {
+    state.abilityKey = state.gcd ? GCD_KEY
+      : (abilityRows.length ? abilityRows[0].key : null);
   }
   const metric = metricInfo();
   const coverage = data.roster_count
@@ -144,6 +181,13 @@ function render(el, project, me) {
   const barHint = state.metric === "active"
     ? "下方百分比 = 个人中位 ÷ 团队个人中位（相对团队）"
     : "下方百分比 = 个人中位 ÷ 团队中位团伤（团队贡献占比）";
+  const gcdBadge = state.gcd && state.gcd.median != null
+    ? `<span class="dps-gcd-badge" title="GCD 利用率 = GCD 覆盖时长 ÷ 个人 activeTime；断档 = 相邻 GCD 间隔 ≥6s">GCD ${fmtPct(state.gcd.median)}</span>` : "";
+  const gcdSub = state.gcd && state.gcd.median != null
+    ? (state.gcd.lowest
+      ? `中位 · 最低 ${fmtPct(state.gcd.lowest.util_pct)}（${esc(state.gcd.lowest.label)}）`
+      : "中位")
+    : `${esc(phaseText)} · ${player ? esc(nameWithServer(player.name, player.server)) : ""} · 按每把次数中位降序`;
 
   el.innerHTML = `<div class="dps-page">
     <div class="dps-head">
@@ -217,7 +261,7 @@ function render(el, project, me) {
         <div class="muted sm">${esc(data.encounter_display || "")} · ${esc(duty)} · ${player ? esc(nameWithServer(player.name, player.server)) : "未选择角色"}</div></section>
     </div>
     <section class="card dps-ability-card">
-      <div class="panel-head"><h3>技能施法</h3><span class="muted sm">${esc(phaseText)} · ${player ? esc(nameWithServer(player.name, player.server)) : ""} · 按每把次数中位降序</span></div>
+      <div class="panel-head"><h3>技能施法</h3>${gcdBadge}<span class="muted sm">${gcdSub}</span></div>
       <div class="dps-ability-split">
         <div class="dps-abilities">${abilitiesHTML(data)}</div>
         <div class="dps-cast-trend">
@@ -227,10 +271,13 @@ function render(el, project, me) {
                 ${RANGES.map(([v, l]) => `<option value="${v}" ${v === state.castRange ? "selected" : ""}>${l}</option>`).join("")}
               </select></span></div>
           <svg class="dps-cast-chart" viewBox="0 0 560 280" preserveAspectRatio="none"></svg>
+          <div class="muted sm dps-cast-foot">${esc(castFootText())}</div>
         </div>
       </div>
       <div class="dps-skill-tip" hidden></div>
     </section>
+    ${gapsSectionHTML(phaseText)}
+    ${potionSectionHTML()}
   </div>`;
   bind(el, project, me);
   drawTrend(el.querySelector(".dps-trend"), data);
@@ -267,12 +314,41 @@ function abilityDisplayName(row, meta = {}) {
   return meta.name || row.name;
 }
 
+/** GCD 利用率伪行 key：选中后右侧画每把 GCD 利用率散点。 */
+const GCD_KEY = "__gcd__";
+/** 爆发药伪行 key：选中后画药窗 GCD 数趋势。 */
+const POTION_KEY = "__potions__";
+
+function potionRowHTML(data) {
+  const p = data.potions;
+  if (!p || !p.pulls) return "";
+  const items = p.items || [];
+  const top = items.length && state.itemMap
+    ? state.itemMap.get(Number(items[0].item_id)) : null;
+  const icon = top && top.icon_id
+    ? `<img class="dps-skill-ico" src="./skill-icons/${top.icon_id}.png" alt="">`
+    : '<span class="dps-skill-ico placeholder" aria-hidden="true"></span>';
+  const selected = state.abilityKey === POTION_KEY ? " selected" : "";
+  const label = top ? `爆发药（${top.name}）` : "爆发药";
+  return `<button type="button" class="dps-ability potion${selected}" data-dps-ability-key="${POTION_KEY}">
+    ${icon}<b>${esc(label)}</b><span>${fmtNum(p.median, 1)} 瓶/把</span>
+    <span class="muted">共 ${fmtNum(p.total)} 瓶</span></button>`;
+}
+
 function abilitiesHTML(data) {
+  const rows = [];
+  if (state.gcd && state.gcd.median != null) {
+    const selected = state.abilityKey === GCD_KEY ? " selected" : "";
+    rows.push(`<button type="button" class="dps-ability gcd${selected}" data-dps-ability-key="${GCD_KEY}">
+      <span class="dps-gcd-ico" aria-hidden="true">G</span><b>GCD 利用率</b>
+      <span>${fmtPct(state.gcd.median)}</span><span class="muted">每把</span></button>`);
+  }
   if (!data.abilities || !data.abilities.length) {
-    return '<div class="empty">该角色暂无已缓存施法数据。</div>';
+    rows.push('<div class="empty">该角色暂无已缓存施法数据。</div>');
+    return rows.join("");
   }
   const info = skillMap();
-  return data.abilities.map((row) => {
+  data.abilities.forEach((row) => {
     const meta = info.get(Number(row.action_id)) || {};
     const icon = meta.icon_id
       ? `<img class="dps-skill-ico" src="./skill-icons/${meta.icon_id}.png" alt="">`
@@ -280,10 +356,13 @@ function abilitiesHTML(data) {
     const selected = state.abilityKey === row.key ? " selected" : "";
     const casts = row.median_casts == null ? "—" : `${fmtNum(row.median_casts, 1)} 次`;
     const share = row.median_share == null ? "—" : fmtPct(row.median_share);
-    return `<button type="button" class="dps-ability${selected}" data-dps-ability-key="${esc(row.key)}">
+    rows.push(`<button type="button" class="dps-ability${selected}" data-dps-ability-key="${esc(row.key)}">
       ${icon}<b>${esc(abilityDisplayName(row, meta))}</b><span>${casts}</span>
-      <span class="muted">${share}</span></button>`;
-  }).join("");
+      <span class="muted">${share}</span></button>`);
+  });
+  const potion = potionRowHTML(data);
+  if (potion) rows.push(potion);
+  return rows.join("");
 }
 
 function rollingMedian(values, size = 7) {
@@ -438,6 +517,12 @@ function drawTrend(svg, data) {
 }
 
 function currentAbility(data) {
+  if (state.abilityKey === GCD_KEY && state.gcd) {
+    return { key: GCD_KEY, name: "GCD 利用率", action_id: null };
+  }
+  if (state.abilityKey === POTION_KEY && data.potions) {
+    return { key: POTION_KEY, name: "爆发药", action_id: null };
+  }
   const rows = data.abilities || [];
   if (!rows.length) return null;
   return rows.find((row) => row.key === state.abilityKey) || rows[0];
@@ -456,15 +541,24 @@ function drawCastChart(el, data) {
     return;
   }
   state.abilityKey = ability.key;
+  if (ability.key === GCD_KEY) { drawGcdChart(el); return; }
+  if (ability.key === POTION_KEY && drawPotionWindowChart(el)) return;
   const meta = skillMap().get(Number(ability.action_id)) || {};
   const displayName = abilityDisplayName(ability, meta);
   const pulls = pullsInRange(data, state.castRange);
   const series = pulls.map((pull) => {
     const row = (data.cast_series || []).find((item) => item.fight_id === pull.fight_id);
+    if (ability.key === POTION_KEY) {
+      const value = row && row.potions != null ? Number(row.potions) : null;
+      return value == null ? null : { pull, value };
+    }
     const value = row && row.values ? row.values[ability.key] : null;
     return value == null ? null : { pull, value: Number(value) };
   }).filter(Boolean);
-  if (title) title.textContent = `${displayName} · 每把施法次数`;
+  if (title) {
+    title.textContent = ability.key === POTION_KEY
+      ? "爆发药 · 每把使用次数" : `${displayName} · 每把施法次数`;
+  }
   if (sub) sub.textContent = `${phaseLabel(data.phases || [], data.phase)} · ${series.length} 把`;
   if (series.length < 2) {
     svg.innerHTML = '<text x="280" y="140" text-anchor="middle" class="dps-empty">该范围暂无足够施法数据</text>';
@@ -497,6 +591,415 @@ function drawCastChart(el, data) {
     parts.push(`<text x="${x(i).toFixed(1)}" y="${H - 8}" text-anchor="middle" class="dps-axis">${esc(fmtDate(series[i].pull.date)).slice(5)}</text>`);
   }
   svg.innerHTML = parts.join("");
+}
+
+function castFootText() {
+  if (state.abilityKey === GCD_KEY) {
+    return state.gcd
+      ? "悬停散点显示该把断档明细；红圈 = 最低那把"
+      : "";
+  }
+  if (state.abilityKey === POTION_KEY) return "每个点 = 一次喝药（30s 药窗），纵轴 = 窗内 GCD 数";
+  return "";
+}
+
+/** GCD 利用率伪行：每把散点 + 中位折线 + 最低把红圈。 */
+function drawGcdChart(el) {
+  const svg = el.querySelector(".dps-cast-chart");
+  const title = el.querySelector("[data-dps-cast-title]");
+  const sub = el.querySelector("[data-dps-cast-sub]");
+  if (!svg) return;
+  const gcd = state.gcd;
+  const series = gcd && gcd.series
+    ? gcd.series.filter((s) => s && s.util_pct != null)
+      .sort((a, b) => Number(a.date) - Number(b.date))
+    : [];
+  if (title) title.textContent = "GCD 利用率 · 每把（%）";
+  if (sub) {
+    sub.textContent = gcd && series.length
+      ? `${series.length} 把 · 断档 ${gcd.gap_pulls} 把 · 共 ${(Number(gcd.gap_total_ms || 0) / 1000).toFixed(0)}s`
+      : "";
+  }
+  if (!series.length) {
+    svg.innerHTML = '<text x="280" y="140" text-anchor="middle" class="dps-empty">暂无 GCD 利用率数据</text>';
+    return;
+  }
+  const W = 560, H = 280, L = 44, R = 14, T = 14, B = 26;
+  const pw = W - L - R, ph = H - T - B;
+  const values = series.map((s) => Number(s.util_pct));
+  let hi = Math.min(100, Math.max(...values) + 2);
+  let lo = Math.max(0, Math.min(...values) - 2);
+  if (hi - lo < 4) {
+    const mid = (hi + lo) / 2;
+    hi = Math.min(100, mid + 2);
+    lo = Math.max(0, mid - 2);
+  }
+  const x = (i) => L + (series.length <= 1 ? pw / 2 : (i / (series.length - 1)) * pw);
+  const y = (v) => T + (1 - (v - lo) / (hi - lo || 1)) * ph;
+  const parts = [];
+  for (let i = 0; i <= 3; i += 1) {
+    const v = lo + ((hi - lo) * i) / 3;
+    const yy = y(v);
+    parts.push(`<line x1="${L}" y1="${yy}" x2="${L + pw}" y2="${yy}" class="dps-grid-line"/>`);
+    parts.push(`<text x="${L - 7}" y="${yy + 4}" text-anchor="end" class="dps-axis">${v.toFixed(1)}</text>`);
+  }
+  const minVal = Math.min(...values);
+  const minIdx = values.indexOf(minVal);
+  const d = series.map((s, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(Number(s.util_pct)).toFixed(1)}`).join(" ");
+  parts.push(`<path d="${d}" class="dps-line"/>`);
+  series.forEach((s, i) => {
+    const isLow = i === minIdx;
+    const gapLines = (s.gaps || [])
+      .map((g) => `断档 +${fmtClock(g.start_rel_ms)} 起 ${(Number(g.dur_ms) / 1000).toFixed(1)}s`)
+      .join("；");
+    const tip = `${s.label} · ${Number(s.util_pct).toFixed(1)}%${s.is_kill ? " · 击杀" : ""}`
+      + (gapLines ? `\n${gapLines}` : "\n无断档");
+    parts.push(`<circle cx="${x(i).toFixed(1)}" cy="${y(Number(s.util_pct)).toFixed(1)}" r="${isLow ? 4.5 : 2.5}"`
+      + ` class="dps-dot${isLow ? " lowest" : ""}"><title>${esc(tip)}</title></circle>`);
+  });
+  const step = Math.max(1, Math.ceil((series.length - 1) / 4));
+  for (let i = 0; i < series.length; i += step) {
+    parts.push(`<text x="${x(i).toFixed(1)}" y="${H - 8}" text-anchor="middle" class="dps-axis">${esc(fmtDate(series[i].date)).slice(5)}</text>`);
+  }
+  svg.innerHTML = parts.join("");
+}
+
+function potionIdentity() {
+  const list = state.potionData && state.potionData.identities
+    ? state.potionData.identities : [];
+  return list.find((item) => item.identity_key === state.identity) || null;
+}
+
+/** 该身份全部药窗（组内 detail + 未分组）平铺。 */
+function potionWindowsOf(item) {
+  if (!item) return [];
+  const rows = [];
+  (item.groups || []).forEach((g) => (g.detail || []).forEach((d) => rows.push(d)));
+  (item.ungrouped || []).forEach((d) => rows.push(d));
+  return rows;
+}
+
+/** 逐药窗趋势（右侧图）：按时间排序的药窗 + 所属组标签。 */
+function potionWindowRows() {
+  const info = potionIdentity();
+  if (!info) return [];
+  const rows = [];
+  (info.groups || []).forEach((g) => (g.detail || []).forEach((d) => rows.push({ ...d, groupLabel: g.label })));
+  (info.ungrouped || []).forEach((d) => rows.push({ ...d, groupLabel: "未分组" }));
+  return rows.sort((a, b) => (Number(a.date) - Number(b.date)) || (Number(a.t_ms) - Number(b.t_ms)));
+}
+
+/** 爆发药伪行：每个药窗一个点，纵轴 = 窗内 GCD 数。有数据返回 true。 */
+function drawPotionWindowChart(el) {
+  const rows = potionWindowRows();
+  if (!rows.length) return false;
+  const svg = el.querySelector(".dps-cast-chart");
+  const title = el.querySelector("[data-dps-cast-title]");
+  const sub = el.querySelector("[data-dps-cast-sub]");
+  if (!svg) return true;
+  if (title) title.textContent = "爆发药 · 药窗内 GCD 数";
+  if (sub) sub.textContent = `${rows.length} 个药窗`;
+  const W = 560, H = 280, L = 44, R = 14, T = 14, B = 26;
+  const pw = W - L - R, ph = H - T - B;
+  const values = rows.map((r) => Number(r.gcd));
+  const hi = Math.max(...values, 2) + 1;
+  const x = (i) => L + (rows.length <= 1 ? pw / 2 : (i / (rows.length - 1)) * pw);
+  const y = (v) => T + (1 - v / (hi || 1)) * ph;
+  const parts = [];
+  for (let i = 0; i <= 3; i += 1) {
+    const v = Math.round((hi * i) / 3);
+    const yy = y(v);
+    parts.push(`<line x1="${L}" y1="${yy}" x2="${L + pw}" y2="${yy}" class="dps-grid-line"/>`);
+    parts.push(`<text x="${L - 7}" y="${yy + 4}" text-anchor="end" class="dps-axis">${v}</text>`);
+  }
+  const med = median(values);
+  if (med != null) parts.push(`<line x1="${L}" y1="${y(med)}" x2="${L + pw}" y2="${y(med)}" class="dps-median"/>`);
+  const d = rows.map((r, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(Number(r.gcd)).toFixed(1)}`).join(" ");
+  parts.push(`<path d="${d}" class="dps-line"/>`);
+  rows.forEach((r, i) => {
+    const tip = `${r.label} ${r.groupLabel} +${fmtClock(r.t_ms)} · 药内 ${r.gcd} GCD / ${r.ogcd} 能力技`
+      + ` · 威力 ${fmtNum(r.potency)}${r.trunc_ms ? ` · 截断 -${(Number(r.trunc_ms) / 1000).toFixed(0)}s` : ""}`;
+    parts.push(`<circle cx="${x(i).toFixed(1)}" cy="${y(Number(r.gcd)).toFixed(1)}" r="2.5" class="dps-dot"><title>${esc(tip)}</title></circle>`);
+  });
+  svg.innerHTML = parts.join("");
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// 断档对比（15s 桶热图）
+// ---------------------------------------------------------------------------
+
+function gapsSectionHTML(phaseText) {
+  const head = `<div class="panel-head"><h3>断档对比 · ${esc(phaseText)}</h3>
+    <span class="muted sm">每格 = 该玩家在该 15 秒里断了 ≥6s GCD 的把数 · 出勤把数做分母 · 该阶段 ≥5 把才显示</span></div>`;
+  const gaps = state.gaps;
+  if (!gaps || !gaps.rows || !gaps.rows.length || !gaps.players || !gaps.players.length) {
+    return `<section class="card dps-gaps-card">${head}<div class="empty">该阶段把数不足（≥5 把）或暂无断档数据。</div></section>`;
+  }
+  const players = gaps.players;
+  const alerts = gaps.alerts || [];
+  const alertCells = new Set(alerts.map((a) => `${a.identity_key}:${a.bucket}`));
+  const alertLine = alerts.length ? `<div class="dps-gaps-alerts">${alerts.map((a) => {
+    const from = Number(a.bucket) * 15;
+    const to = from + 15;
+    return `<div class="dps-gaps-alert"><span class="badge warn">提醒</span>
+      <span><b>${esc(a.name)}（${esc(a.position || "?")}）</b> 在 ${esc(phaseText)}开始后 ${from}~${to} 秒`
+      + ` 有 ${a.own}/${a.attended} 把断档，同段队友中位 ${a.mates_median} 把——疑似个人循环或该机制处理</span></div>`;
+  }).join("")}</div>` : "";
+  const grid = [`<div class="dps-gaps-grid" style="grid-template-columns: 76px repeat(${players.length}, minmax(0,1fr))">`,
+    `<span class="dps-gaps-corner muted sm">${esc(phaseText)}开始后</span>`];
+  players.forEach((p) => {
+    grid.push(`<span class="dps-gaps-head"><b>${esc(p.position || "?")}</b><small>${esc(p.name)}</small></span>`);
+  });
+  gaps.rows.forEach((row) => {
+    const mech = row.is_mechanism ? " mech" : "";
+    grid.push(`<span class="dps-gaps-label${mech}">${esc(row.label)}`
+      + `${row.is_mechanism ? '<i class="dps-gaps-mech" title="机制行：全团集体断档，仅参考不提醒">◆</i>' : ""}</span>`);
+    players.forEach((p) => {
+      const count = Number(row.counts ? row.counts[p.identity_key] : 0) || 0;
+      const attended = Math.max(1, Number(p.attended) || 0);
+      const alpha = (0.16 + 0.7 * Math.min(1, count / attended)).toFixed(2);
+      const alert = alertCells.has(`${p.identity_key}:${row.bucket}`);
+      const style = count > 0 ? ` style="--gaps-a:${alpha}"` : "";
+      grid.push(`<span class="dps-gaps-cell${count > 0 ? " on" : ""}${alert ? " alert" : ""}${row.is_mechanism ? " mech" : ""}"${style}`
+        + ` title="${esc(p.name)} ${esc(row.label)}：${count}/${attended} 把断档">${count > 0 ? count : ""}</span>`);
+    });
+  });
+  grid.push("</div>");
+  const legend = `<div class="dps-gaps-legend muted sm">
+    <span><i class="dps-gaps-swatch"></i>颜色越深 = 断档把数越多</span>
+    <span><i class="dps-gaps-swatch alert"></i>黄框 = 个人断档集中（本人 ≥3 把且队友中位 ≤1，触发提醒）</span>
+    <span>◆ 机制行 = 全团集体断档，仅参考不提醒</span></div>`;
+  return `<section class="card dps-gaps-card">${head}${alertLine}${grid.join("")}${legend}</section>`;
+}
+
+// ---------------------------------------------------------------------------
+// 爆发药（战斗级）
+// ---------------------------------------------------------------------------
+
+function panelSkillMeta(aid) {
+  const level = state.data && state.data.duty_level;
+  const row = (state.skills[level] || []).find((r) => Number(r.action_id) === Number(aid));
+  if (row) {
+    const cat = Number(row.action_category) || 0;
+    return {
+      name: row.name, icon_id: row.icon_id || 0,
+      kind: cat === 2 || cat === 3 ? "gcd" : cat === 4 ? "ogcd" : null,
+    };
+  }
+  const item = state.itemMap ? state.itemMap.get(Number(aid)) : null;
+  if (item) return { name: item.name, icon_id: item.icon_id || 0, kind: "ogcd" };
+  return { name: `#${aid}`, icon_id: 0, kind: null };
+}
+
+function icoHTML(aid, sm, size) {
+  const meta = (sm && sm[aid]) || panelSkillMeta(aid);
+  const title = esc(meta.name || `#${aid}`);
+  if (meta.icon_id) {
+    return `<img class="dps-axis-ico ${size}" src="./skill-icons/${meta.icon_id}.png" alt="" title="${title}">`;
+  }
+  return `<span class="dps-axis-ico ${size} placeholder" title="${title}"></span>`;
+}
+
+function sameSeq(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((v, i) => Number(v) === Number(b[i]));
+}
+
+/** 紧凑轴条（xivanalysis 式）：GCD 大图标，两个 GCD 之间固定 2 个能力技空位（单个居中）。 */
+function axisStripHTML(sequence, sm, potionIcon, truncMs) {
+  const parts = [];
+  if (potionIcon) {
+    parts.push(`<img class="dps-axis-ico potion" src="./skill-icons/${potionIcon}.png" alt="" title="爆发药">`);
+  }
+  let pending = [];
+  const flush = () => {
+    if (!pending.length) return;
+    const slots = pending.slice(0, 2);
+    parts.push(`<span class="dps-axis-ogcd n${slots.length}">${slots.map((a) => icoHTML(a, sm, "sm")).join("")}</span>`);
+    pending = [];
+  };
+  (sequence || []).forEach((aid) => {
+    const kind = ((sm && sm[aid]) || panelSkillMeta(aid)).kind;
+    if (kind === "gcd") {
+      flush();
+      parts.push(icoHTML(aid, sm, "lg"));
+    } else {
+      pending.push(aid);
+    }
+  });
+  flush();
+  if (Number(truncMs) > 0) {
+    parts.push(`<span class="dps-axis-trunc">截断 -${(Number(truncMs) / 1000).toFixed(0)}s</span>`);
+  }
+  return `<div class="dps-axis-strip">${parts.join("")}</div>`;
+}
+
+/** 轴下方统计行：GCD 技能 ×N 依次列出，能力技归为一组。 */
+function axisCountsHTML(sequence, sm) {
+  const order = [];
+  const counts = new Map();
+  (sequence || []).forEach((aid) => {
+    const key = Number(aid);
+    if (!counts.has(key)) { counts.set(key, 0); order.push(key); }
+    counts.set(key, counts.get(key) + 1);
+  });
+  const gcdParts = [];
+  const ogcdParts = [];
+  order.forEach((aid) => {
+    const meta = (sm && sm[aid]) || panelSkillMeta(aid);
+    const text = `${esc(meta.name || `#${aid}`)}×${counts.get(aid)}`;
+    if (meta.kind === "gcd") gcdParts.push(text);
+    else ogcdParts.push(text);
+  });
+  const bits = gcdParts.join(" · ");
+  const ogcdText = ogcdParts.length ? `能力技 ${ogcdParts.join(" · ")}` : "";
+  return [bits, ogcdText].filter(Boolean).join("　");
+}
+
+function detailOf(group, entry) {
+  if (!entry) return null;
+  return (group.detail || []).find((d) => Number(d.fight_id) === Number(entry.fight_id)) || null;
+}
+
+function axisCardHTML(opts) {
+  return `<div class="dps-axis-card">
+    <div class="dps-axis-card-head"><b>${esc(opts.title)}</b><span class="muted sm">${opts.value || ""}</span></div>
+    <div class="dps-axis-card-sub muted sm">${opts.sub || ""}</div>
+    ${axisStripHTML(opts.sequence, opts.sm, opts.potionIcon, opts.truncMs)}
+    <div class="dps-axis-counts muted">${axisCountsHTML(opts.sequence, opts.sm) || ""}</div>
+  </div>`;
+}
+
+function axisCompareHTML(group) {
+  const sm = group.skill_map || {};
+  const modal = group.modal || {};
+  const potionIcon = (() => {
+    const match = (group.detail || []).find((d) => sameSeq(d.sequence, modal.sequence));
+    const pid = match ? match.potion_id
+      : (group.detail && group.detail[0] ? group.detail[0].potion_id : 0);
+    const meta = pid ? ((sm && sm[pid]) || panelSkillMeta(pid)) : null;
+    return meta && meta.icon_id ? meta.icon_id : 0;
+  })();
+  const cards = [];
+  cards.push(axisCardHTML({
+    title: "众数轴", value: modal.agree != null ? `${modal.agree}/${modal.of} 把一致` : "—",
+    sub: `完整施法序列口径 · 基准威力 ${fmtNum(modal.potency)}`,
+    sequence: modal.sequence || [], sm, potionIcon, truncMs: 0,
+  }));
+  ["best", "worst"].forEach((which) => {
+    const entry = group[which];
+    if (!entry) return;
+    const d = detailOf(group, entry) || entry;
+    const label = which === "best" ? "组内基准威力最高" : "组内基准威力最低";
+    const cardsub = `${label} · 药内 ${d.gcd} GCD + ${d.ogcd} 能力技`
+      + `${Number(d.trunc_ms) > 0 ? ` · 窗口被截 ${(Number(d.trunc_ms) / 1000).toFixed(0)}s` : " · 未截断"}`;
+    cards.push(axisCardHTML({
+      title: `${which === "best" ? "最好" : "最坏"} · ${fmtNum(entry.potency)}`,
+      value: esc(entry.label || ""), sub: cardsub,
+      sequence: entry.sequence || [], sm, potionIcon, truncMs: d.trunc_ms,
+    }));
+  });
+  return `<div class="dps-axis-box"><div class="dps-axis-box-head muted sm">
+    参照轴对比 · xivanalysis 式紧凑轴条 · GCD 大图标 · 两个 GCD 间固定 2 个能力技空位（单个居中）</div>
+    ${cards.join("")}</div>`;
+}
+
+function potionDetailList(detail, group) {
+  if (!detail || !detail.length) return "";
+  const modalSeq = group && group.modal ? group.modal.sequence : null;
+  const sm = (group && group.skill_map) || null;
+  const rows = detail.map((d, i) => {
+    const matchText = modalSeq
+      ? (d.modal_match ? "与众数轴一致" : "与众数轴不一致") : "";
+    const t = `P${d.phase} +${fmtClock(d.t_ms)}`;
+    const trunc = Number(d.trunc_ms) > 0 ? `-${(Number(d.trunc_ms) / 1000).toFixed(0)}s` : "—";
+    const potMeta = d.potion_id ? ((sm && sm[d.potion_id]) || panelSkillMeta(d.potion_id)) : null;
+    return `<div class="dps-pot-win" data-dps-win="${i}">
+      <button type="button" class="dps-pot-win-row" data-dps-win-toggle>
+        <span class="dps-pot-win-label">${esc(d.label)}</span>
+        <span class="${d.is_kill ? "dps-kill" : "dps-wipe"}">${d.is_kill ? "击杀" : "未过本"}</span>
+        <span>${esc(t)}</span>
+        <span>${fmtNum(d.gcd)} / ${fmtNum(d.ogcd)}</span>
+        <span>${fmtNum(d.potency)}</span><span>${trunc}</span>
+        <span class="dps-pot-win-caret" aria-hidden="true">▸</span>
+      </button>
+      <div class="dps-pot-win-body" hidden>
+        <div class="muted sm">${matchText ? `该把药窗 · ${matchText}` : "该把药窗"}</div>
+        ${axisStripHTML(d.sequence, sm, potMeta && potMeta.icon_id ? potMeta.icon_id : 0, d.trunc_ms)}
+      </div>
+    </div>`;
+  }).join("");
+  return `<div class="dps-pot-wins"><div class="dps-pot-wins-head muted sm">
+    <span>把</span><span>结果</span><span>喝药时刻</span><span>GCD/能力技</span><span>基准威力</span><span>截断</span><span></span></div>
+    ${rows}</div>`;
+}
+
+function potionSummaryTable(pd) {
+  const rows = pd.identities.map((item) => {
+    const wins = potionWindowsOf(item);
+    const trunc = wins.filter((w) => Number(w.trunc_ms) > 0).length;
+    const sel = item.identity_key === state.identity ? " selected" : "";
+    const phaseBits = Object.entries(item.phase_counts || {})
+      .sort(([a], [b]) => String(a).localeCompare(String(b)))
+      .map(([p, n]) => `${esc(p)}×${n}`).join(" · ");
+    const gcdMed = wins.length ? median(wins.map((w) => Number(w.gcd))) : null;
+    const ogcdMed = wins.length ? median(wins.map((w) => Number(w.ogcd))) : null;
+    return `<tr class="dps-pot-row${sel}" data-dps-potion-identity="${esc(item.identity_key)}">
+      <td><b>${esc(item.name)}</b><span class="muted sm"> ${esc(item.position || "")}${item.job ? ` · ${esc(jobInfo(item.job).full)}` : ""}</span></td>
+      <td>${item.potion_pulls}/${item.attended}</td>
+      <td>${item.avg_bottles != null ? `${fmtNum(item.avg_bottles, 1)}（${fmtNum(item.bottles)} 瓶）` : "—"}</td>
+      <td>${phaseBits || "—"}</td>
+      <td>${gcdMed != null ? fmtNum(gcdMed, 1) : "—"}</td>
+      <td>${ogcdMed != null ? fmtNum(ogcdMed, 1) : "—"}</td>
+      <td>${trunc || "—"}</td></tr>`;
+  }).join("");
+  return `<div class="dps-pot-table-wrap"><table class="dps-pot-table">
+    <thead><tr><th>身份</th><th>喝药把数</th><th>均瓶/把</th><th>瓶落 P</th><th>药内 GCD 中位</th><th>能力技中位</th><th>截断把数</th></tr></thead>
+    <tbody>${rows}</tbody></table></div>`;
+}
+
+function potionIdentityBlock() {
+  const item = potionIdentity();
+  if (!item) {
+    return '<div class="empty">点上方表格一行，查看该身份的参照轴对比与逐把药窗。</div>';
+  }
+  const groups = item.groups || [];
+  const ungrouped = item.ungrouped || [];
+  const totalChips = groups.length + (ungrouped.length ? 1 : 0);
+  let sel = Number(state.potionGroupSel[state.identity] || 0);
+  if (!(sel >= 0 && sel < Math.max(1, totalChips))) sel = 0;
+  const chips = groups.map((g, i) => `<button type="button" class="dps-pot-chip${sel === i ? " active" : ""}" data-dps-pgroup="${i}">${esc(g.label)} 组 · ${g.windows} 把</button>`).join("")
+    + (ungrouped.length
+      ? `<button type="button" class="dps-pot-chip${sel === groups.length ? " active" : ""}" data-dps-pgroup="${groups.length}">未分组 · ${ungrouped.length} 把（样本不足，仅列表）</button>`
+      : "");
+  let body;
+  if (sel < groups.length) {
+    body = axisCompareHTML(groups[sel]) + potionDetailList(groups[sel].detail, groups[sel]);
+  } else {
+    body = potionDetailList(ungrouped, null);
+  }
+  return `<div class="dps-pot-detail">
+    <div class="dps-pot-head"><b>${esc(item.name)}</b>
+      <span class="muted sm">${esc(item.position || "")} · ${item.potion_pulls}/${item.attended} 把喝药 · 共 ${item.bottles} 瓶</span></div>
+    ${chips ? `<div class="dps-pot-chips">${chips}</div>` : '<div class="muted sm">喝药把数不足（≥3 把才排名），仅列表展示。</div>'}
+    ${body}</div>`;
+}
+
+function potionSectionHTML() {
+  const head = `<div class="panel-head"><h3>爆发药（战斗级）</h3>
+    <span class="muted sm">按喝药时刻自动分组 · 间隔 >20s 切组 · 组内 ≥3 把才排名 · 仅统计阶段缓存齐全的把</span></div>`;
+  const pd = state.potionData;
+  if (!pd || !pd.identities || !pd.identities.length) {
+    return `<section class="card dps-potion-card">${head}<div class="empty">暂无可分析的爆发药数据；需要 v4 施法缓存覆盖完整战斗。</div></section>`;
+  }
+  return `<section class="card dps-potion-card">${head}
+    ${potionSummaryTable(pd)}
+    ${potionIdentityBlock()}
+    <div class="muted sm dps-potion-note">口径：威力 = 基准威力合计，不含暴击/直击/连击/团辅增伤（同组同职业对比自洽）·
+    众数轴 = 完整施法序列出现次数最多的药窗轴（技能顺序一致才算同一轴）· 截断 = 喝药起 30s 窗口未打满
+    （战斗结束/灭团/阶段强制停机），截断把不参与最好/最坏排名 · 未分组样本不参与排名，仅列表展示</div>
+  </section>`;
 }
 
 function skillDescHTML(text) {
@@ -547,7 +1050,40 @@ function bindSkillTips(el) {
     tip.style.top = `${Math.max(8, Math.min(window.innerHeight - tipHeight - 8, top))}px`;
   };
   rows.forEach((node) => {
-    const row = (state.data.abilities || []).find((item) => item.key === node.dataset.dpsAbilityKey);
+    const key = node.dataset.dpsAbilityKey;
+    if (key === POTION_KEY) {
+      const showPotion = () => {
+        const p = (state.data && state.data.potions) || null;
+        if (!p) return;
+        const breakdown = (p.items || []).map((item) => {
+          const meta = state.itemMap ? state.itemMap.get(Number(item.item_id)) : null;
+          return `${esc(meta ? meta.name : `#${item.item_id}`)} × ${fmtNum(item.casts)}`;
+        }).join("<br>");
+        const perPull = (state.data.cast_series || [])
+          .filter((row) => row && row.potions != null)
+          .map((row) => `${esc(fmtDate(row.date))}：${fmtNum(row.potions)} 瓶`).join("<br>");
+        tip.innerHTML = `<div class="dps-skill-tip-head"><div><b>爆发药</b>
+            <span>道具不计入技能循环占比</span></div></div>
+          <div class="dps-skill-tip-meta">中位 ${fmtNum(p.median, 1)} 瓶/把 · 共 ${fmtNum(p.total)} 瓶（${p.pulls} 把）</div>
+          <p>${breakdown || "本地道具库暂无明细。"}</p>
+          <div class="dps-skill-tip-foot">${perPull || ""}</div>`;
+        tip.hidden = false;
+        const rect = node.getBoundingClientRect();
+        const tipHeight = Math.max(120, tip.offsetHeight || 240);
+        const below = rect.bottom + 8;
+        const above = rect.top - tipHeight - 8;
+        const top = (below + tipHeight <= window.innerHeight - 8 || above < 8) ? below : above;
+        tip.style.left = `${Math.min(window.innerWidth - 400, Math.max(8, rect.left))}px`;
+        tip.style.top = `${Math.max(8, Math.min(window.innerHeight - tipHeight - 8, top))}px`;
+      };
+      node.onmouseenter = showPotion;
+      node.onmousemove = showPotion;
+      node.onmouseleave = () => { tip.hidden = true; };
+      node.onfocus = showPotion;
+      node.onblur = () => { tip.hidden = true; };
+      return;
+    }
+    const row = (state.data.abilities || []).find((item) => item.key === key);
     if (!row) return;
     node.onmouseenter = () => show(node, row);
     node.onmousemove = () => show(node, row);
@@ -601,6 +1137,27 @@ function bind(el, project, me) {
     node.onclick = () => {
       state.abilityKey = node.dataset.dpsAbilityKey;
       render(el, project, me);
+    };
+  });
+  el.querySelectorAll("[data-dps-potion-identity]").forEach((row) => {
+    row.onclick = async () => {
+      state.identity = row.dataset.dpsPotionIdentity;
+      state.abilityKey = null;
+      state.searchError = "";
+      state.searchText = "";
+      await load(el, project, me);
+    };
+  });
+  el.querySelectorAll("[data-dps-pgroup]").forEach((chip) => {
+    chip.onclick = () => {
+      state.potionGroupSel[state.identity] = Number(chip.dataset.dpsPgroup) || 0;
+      render(el, project, me);
+    };
+  });
+  el.querySelectorAll("[data-dps-win-toggle]").forEach((btn) => {
+    btn.onclick = () => {
+      const body = btn.parentElement.querySelector(".dps-pot-win-body");
+      if (body) body.hidden = !body.hidden;
     };
   });
   const limit = el.querySelector("[data-dps-limit]");
@@ -689,6 +1246,7 @@ async function ensureCasts(el, project, me) {
       if (job.status === "done" || job.status === "error") break;
     }
     window.ffxivspRefreshJobs?.();
+    state.potionData = null;
     await load(el, project, me);
   } catch (error) {
     // 不把一次失败变成无限重试；下次刷新页面再试。
@@ -711,5 +1269,6 @@ async function waitJob(projectId, jobId, el, project, me) {
     if (job.status === "error") { toast(job.error || "补缺失败", true); break; }
   }
   window.ffxivspRefreshJobs?.();
+  state.potionData = null;
   await load(el, project, me);
 }

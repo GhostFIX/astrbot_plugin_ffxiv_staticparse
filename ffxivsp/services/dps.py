@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import statistics
 from dataclasses import dataclass
@@ -23,10 +24,13 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from ..models import (
-    Character, Fight, FightParticipant, FightPhaseDps, Report, RosterAssignment, now_ms,
+    Character, Fight, FightParticipant, FightPhaseDps, Project, Report,
+    RosterAssignment, now_ms,
 )
 from .jobs import canonical_job
 from .phase import fight_phase_entries, phase_layout
+
+logger = logging.getLogger(__name__)
 
 METRICS = {
     "ndps": ("n", "nDPS"),
@@ -47,21 +51,55 @@ query ($code: String!, $fightIDs: [Int], $start: Float!, $end: Float!, $dataType
   }
 }"""
 
-# Casts 的 table(viewBy: Source) 只返回每个 actor 的前 5 个技能；
-# viewBy: Ability 才返回完整的 cast 列表（含 composite 子条目）。
-CASTS_QUERY = """
-query ($code: String!, $fightIDs: [Int], $start: Float!, $end: Float!) {
-  reportData {
-    report(code: $code) {
-      table(dataType: Casts, fightIDs: $fightIDs, startTime: $start, endTime: $end,
-            hostilityType: Friendlies, viewBy: Ability)
-    }
-  }
-}"""
+# v4 起施法数据改走 events（dataType: Casts, type=="cast"）：技能计数形状与
+# v3 一致（每 actor 一个 abilities 列表），另加 "__log"：每 actor 的
+# (fight 相对毫秒, ability_id) 时间戳对，供 GCD 利用率 / 断档 / 爆发药窗分析。
+# 只拉 Casts 一个 dataType；P1 窗口前探 12 秒抓倒数喝药（允许负时间戳，只保留道具）。
+CASTS_VERSION = 4
+P1_PREFETCH_MS = 12_000
+# 点数保险丝：补缺前查询 rateLimit，剩余点数低于该值即暂停（记录日志）。
+POINTS_FLOOR = 300
 
-CASTS_VERSION = 2
+
+class PointsGuard:
+    """每把拉取前后记录 pointsSpentThisHour 差值写日志；剩余点数 < 保险丝则暂停补缺。
+
+    rateLimit 查询本身消耗 1 点，按把计（一把内含多个阶段窗口也只查一次）。
+    """
+
+    def __init__(self, client) -> None:
+        self.client = client
+        self.last_spent: float | None = None
+        self.stopped = False
+        self.reason = ""
+
+    def before_pull(self, label: str) -> bool:
+        if self.stopped:
+            return False
+        try:
+            info = self.client.rate_limit()
+            limit = float(info.get("limitPerHour") or 0)
+            spent = float(info.get("pointsSpentThisHour") or 0)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("FFLogs 点数查询失败（%s），按无保险丝继续补缺", exc)
+            return True
+        if self.last_spent is None:
+            logger.info("FFLogs 点数[%s]：起点已用 %.0f", label, spent)
+        else:
+            logger.info("FFLogs 点数[%s]：上一把消耗 %.1f，累计已用 %.0f",
+                        label, spent - self.last_spent, spent)
+        self.last_spent = spent
+        if limit > 0 and limit - spent < POINTS_FLOOR:
+            self.stopped = True
+            self.reason = (f"FFLogs 剩余点数 {limit - spent:.0f} 低于保险丝 "
+                           f"{POINTS_FLOOR}，暂停补缺")
+            logger.warning("FFLogs 点数保险丝触发：%s", self.reason)
+            return False
+        return True
 _CONSUMABLE_RE = re.compile(
-    r"(?:Grade\s+\d+.*\[HQ\])|(?:Gemdraught)|(?:Tincture)|(?:爆发药)",
+    r"(?:Grade\s+\d+.*\[HQ\])|(?:Gemdraught)|(?:Tincture)|(?:爆发药)"
+    r"|(?:之(?:宝药|幻药|灵药|秘药|妙药|仙药|龙药|药)(?:汤)?)"
+    r"|(?:强化仙药)",
     re.IGNORECASE,
 )
 
@@ -207,19 +245,6 @@ def _table(client, code: str, fight_id: int | None, start: float, end: float,
     return table if isinstance(table, dict) else {}
 
 
-def _casts_table(client, code: str, fight_id: int | None, start: float,
-                 end: float) -> dict:
-    data = client.query(CASTS_QUERY, {
-        "code": code, "fightIDs": [int(fight_id)] if fight_id is not None else None,
-        "start": float(start), "end": float(end),
-    })
-    report = ((data.get("reportData") or {}).get("report")) or {}
-    table = report.get("table")
-    if isinstance(table, dict) and isinstance(table.get("data"), dict):
-        table = table["data"]
-    return table if isinstance(table, dict) else {}
-
-
 def _raw_number(value) -> float:
     try:
         return float(value or 0)
@@ -256,64 +281,75 @@ def _parse_players(table: dict) -> list[dict]:
     return players
 
 
-def _parse_casts(table: dict) -> dict:
-    """解析 Casts table。
+def _parse_cast_events(events: list[dict], actor_ids: set[int], fight: Fight,
+                       window: PhaseWindow, base_ms: int, level: int | None) -> dict:
+    """把 events cast 事件流整理成 v4 缓存。
 
-    - 新查询 ``viewBy: Ability``：每个条目是一行 ability，带 actor / total；
-      完整列表（含 composite.subentries）。
-    - 兼容旧缓存 ``viewBy: Source``：entries[].abilities 只有前 5 个技能。
+    返回 ``{"__v": 4, "<actor>": [abilities...], "__log": {"<actor>": [[ms, id], ...]}}``：
+    - abilities 形状与 v3 一致（id / name / casts / consumable），前端无需改动；
+    - ``__log`` 的时间戳为 fight 相对毫秒（绝对时间 - fight.start_at）；
+    - P1 前探窗口（ms < 0）只保留爆发药等道具 cast，其余战前事件不进日志；
+    - 道具 cast（含倒数喝药）计入 P1 的 abilities 计数，保证「每把喝了几瓶」可用。
     """
-    grouped: dict[str, dict[str, dict]] = {}
+    from . import skilldb
 
-    def add(actor, ability: dict) -> None:
-        if actor is None or not isinstance(ability, dict):
-            return
+    counts: dict[str, dict[int, int]] = {}
+    logs: dict[str, list[list[int]]] = {}
+    start_ms = int(window.start_ms)
+    end_ms = int(window.end_ms)
+    for event in events:
         try:
-            count = int(ability.get("total") or 0)
+            ts = int(event.get("timestamp") or 0)
+            source = int(event.get("sourceID") or 0)
+            ability = int(event.get("abilityGameID") or 0)
         except (TypeError, ValueError):
-            return
-        if count <= 0:
-            return
-        action_id = ability.get("guid")
-        if action_id is None:
-            action_id = ability.get("id")
-        name = str(ability.get("name") or "")
-        if is_consumable_cast(name) or is_auto_attack(name, action_id):
-            return
-        name = normalize_cast_name(name, action_id)
-        key = str(int(action_id)) if action_id is not None else f"name:{name}"
-        bucket = grouped.setdefault(str(actor), {})
-        item = bucket.setdefault(key, {
-            "id": int(action_id) if action_id is not None else None,
-            "name": name,
-            "casts": 0,
-        })
-        item["casts"] += count
-        if not item["name"] and name:
-            item["name"] = name
-
-    for entry in table.get("entries") or []:
-        if not isinstance(entry, dict):
             continue
-        if entry.get("composite"):
-            for sub in entry.get("subentries") or []:
-                if isinstance(sub, dict):
-                    add(sub.get("actor"), sub)
+        if ability <= 0 or source not in actor_ids:
             continue
-        if entry.get("abilities") is not None:
-            # 旧 Source 结构：entry 是 actor，abilities 是前 5 个技能。
-            actor = entry.get("id")
-            for ability in entry.get("abilities") or []:
-                add(actor, ability)
+        ms = ts - int(base_ms)
+        potion = skilldb.is_potion(ability)
+        if ms < 0 and not potion:
             continue
-        # Ability 结构：entry 本身就是一条 actor × ability。
-        add(entry.get("actor"), entry)
+        akey = str(source)
+        logs.setdefault(akey, []).append([ms, ability])
+        if potion or (start_ms <= ms <= end_ms):
+            bucket = counts.setdefault(akey, {})
+            bucket[ability] = bucket.get(ability, 0) + 1
 
     casts: dict[str, object] = {"__v": CASTS_VERSION}
-    for actor, bucket in grouped.items():
-        casts[actor] = sorted(
-            bucket.values(), key=lambda item: (-int(item["casts"]), str(item["name"])))
+    for akey, bucket in counts.items():
+        abilities = [{
+            "id": ability,
+            "name": skilldb.skill_name(ability, level),
+            "casts": count,
+            "consumable": skilldb.is_potion(ability),
+        } for ability, count in bucket.items()]
+        casts[akey] = sorted(abilities, key=lambda item: (-int(item["casts"]), str(item["name"])))
+    casts["__log"] = {akey: sorted(entries, key=lambda e: e[0])
+                      for akey, entries in logs.items()}
     return casts
+
+
+def fetch_phase_events(db: Session, client, fight: Fight, window: PhaseWindow) -> dict:
+    """按阶段窗口拉取 cast 事件流并整理为 v4 施法缓存（内部做 P1 前探）。"""
+    from .encounters import project_encounter_fields
+    from .fflogs import fetch_cast_events
+    from .skilldb import pick_level
+
+    report = _report_for(db, fight)
+    if report is None or not report.code or report.start_at is None:
+        raise ValueError("报告缺少 code / start_at，无法拉取施法事件")
+    base = int(fight.start_at) - int(report.start_at)
+    prefetch = P1_PREFETCH_MS if int(window.phase) == 1 else 0
+    start = base + int(window.start_ms) - prefetch
+    end = base + int(window.end_ms)
+    events = fetch_cast_events(client, report.code, start, end)
+    actor_ids = {int(actor) for (_, actor) in _participants(db, [fight])}
+    project = db.get(Project, int(fight.project_id))
+    level = None
+    if project is not None:
+        level = pick_level(project_encounter_fields(db, project).get("duty_level"))
+    return _parse_cast_events(events, actor_ids, fight, window, base, level)
 
 
 def _completed_windows(fight: Fight) -> list[PhaseWindow]:
@@ -389,8 +425,7 @@ def fetch_phase(db: Session, client, fight: Fight, window: PhaseWindow,
     team_damage = sum(float(player.get("n") or 0) for player in players)
     casts = {}
     if include_casts:
-        cast_table = _casts_table(client, report.code, fight.fight_id, start, end)
-        casts = _parse_casts(cast_table)
+        casts = fetch_phase_events(db, client, fight, window)
     return FightPhaseDps(
         fight_id=int(fight.id), phase=window.phase,
         window_ms=window.window_ms, downtime_ms=downtime,
@@ -475,8 +510,13 @@ def sync_project_dps(db: Session, project_id: int, client, limit: int = 50,
     processed = 0
     errors: list[str] = []
     stop = False
+    guard = PointsGuard(client)
     for fight, windows in take:
         processed += 1
+        if not guard.before_pull(f"pull {fight.id}"):
+            stop = True
+            errors.append(guard.reason)
+            break
         for window in windows:
             try:
                 # 先成功拉到新数据，再替换旧行；避免拉取失败时把可用缓存删掉。
@@ -517,6 +557,7 @@ def sync_project_dps(db: Session, project_id: int, client, limit: int = 50,
         "total_missing": len(missing),
         "total_pulls": len(groups),
         "points_used": round(filled * 1.5, 1),
+        "points_guard": guard.reason or ("触发，已暂停" if guard.stopped else ""),
         "errors": errors[-20:],
     }
 
@@ -531,7 +572,7 @@ def missing_cast_rows(db: Session, project_id: int, phase: int | None = None) ->
             Fight.is_trash == 0,
             or_(
                 FightPhaseDps.casts_json == "",
-                func.instr(FightPhaseDps.casts_json, '"__v":2') == 0,
+                func.instr(FightPhaseDps.casts_json, f'"__v":{CASTS_VERSION}') == 0,
             ),
         )
         .order_by(Fight.start_at.desc(), Fight.id.desc(), FightPhaseDps.phase)
@@ -548,14 +589,7 @@ def fetch_casts_for_row(db: Session, client, fight: Fight,
     if not windows:
         return False
     window = windows[0]
-    report = _report_for(db, fight)
-    if report is None or not report.code or report.start_at is None:
-        raise ValueError("报告缺少 code / start_at，无法拉取 Casts")
-    base = int(fight.start_at) - int(report.start_at)
-    start = base + window.start_ms
-    end = base + window.end_ms
-    table = _casts_table(client, report.code, fight.fight_id, start, end)
-    casts = _parse_casts(table)
+    casts = fetch_phase_events(db, client, fight, window)
     row.casts_json = json.dumps(casts, ensure_ascii=False, separators=(",", ":"))
     row.fetched_at = now_ms()
     db.add(row)
@@ -595,8 +629,13 @@ def sync_project_casts(db: Session, project_id: int, client, phase: int | None =
     processed = 0
     errors: list[str] = []
     stop = False
+    guard = PointsGuard(client)
     for fight, rows in take:
         processed += 1
+        if not guard.before_pull(f"pull {fight.id}"):
+            stop = True
+            errors.append(guard.reason)
+            break
         for row in rows:
             try:
                 if fetch_casts_for_row(db, client, fight, row):
@@ -626,6 +665,7 @@ def sync_project_casts(db: Session, project_id: int, client, phase: int | None =
         "total_missing": len(missing),
         "total_pulls": len(groups),
         "points_used": round(filled * 1.5, 1),
+        "points_guard": guard.reason or ("触发，已暂停" if guard.stopped else ""),
         "errors": errors[-20:],
     }
 
@@ -909,6 +949,7 @@ def aggregate(project_id: int, phase: int, metric: str = "ndps",
 
     abilities: list[dict] = []
     cast_series: list[dict] = []
+    potion_items: dict[int, int] = {}
     if selected_key:
         counts: dict[str, list[int]] = {}
         shares: dict[str, list[float]] = {}
@@ -922,12 +963,26 @@ def aggregate(project_id: int, phase: int, metric: str = "ndps",
             if entry is None:
                 cast_series.append({
                     "fight_id": pull["fight_id"], "date": pull["date"], "values": {},
+                    "potions": None,
                 })
                 continue
             casts = _casts_for_row(db, pull["fight_id"], phase)
+            raw_items = casts.get(str(entry["actor_id"])) or []
+            potions = 0
+            for item in raw_items:
+                if item.get("consumable") or is_consumable_cast(item.get("name") or ""):
+                    potions += max(0, int(item.get("casts") or 0))
+                    item_id = item.get("id")
+                    if item_id is not None:
+                        try:
+                            potion_items[int(item_id)] = potion_items.get(int(item_id), 0) \
+                                + max(0, int(item.get("casts") or 0))
+                        except (TypeError, ValueError):
+                            pass
             items = [
-                item for item in (casts.get(str(entry["actor_id"])) or [])
-                if not is_consumable_cast(item.get("name") or "")
+                item for item in raw_items
+                if not item.get("consumable")
+                and not is_consumable_cast(item.get("name") or "")
                 and not is_auto_attack(item.get("name") or "", item.get("id"))
             ]
             total = sum(max(0, int(item.get("casts") or 0)) for item in items)
@@ -951,6 +1006,7 @@ def aggregate(project_id: int, phase: int, metric: str = "ndps",
             cast_series.append({
                 "fight_id": pull["fight_id"], "date": pull["date"],
                 "values": series_values,
+                "potions": potions,
             })
         for ability_key, values in counts.items():
             abilities.append({
@@ -961,6 +1017,20 @@ def aggregate(project_id: int, phase: int, metric: str = "ndps",
                 "median_share": _median(shares.get(ability_key) or []),
             })
         abilities.sort(key=lambda x: (-(x["median_casts"] or 0), x["name"]))
+
+    # 爆发药汇总：每把数量序列 + 道具明细（item_id -> 总次数），供前端单独成行展示。
+    potion_pulls = [int(row.get("potions") or 0)
+                  for row in cast_series if row.get("potions") is not None]
+    potions_out = None
+    if potion_pulls:
+        potions_out = {
+            "median": _median(potion_pulls),
+            "total": sum(potion_pulls),
+            "pulls": len(potion_pulls),
+            "items": [{"item_id": item_id, "casts": count}
+                      for item_id, count in sorted(
+                          potion_items.items(), key=lambda kv: -kv[1])],
+        }
 
     return {
         "project_id": project_id,
@@ -980,6 +1050,7 @@ def aggregate(project_id: int, phase: int, metric: str = "ndps",
         "casts_missing": sum(1 for row in rows if not row.casts_json),
         "abilities": abilities,
         "cast_series": cast_series,
+        "potions": potions_out,
     }
 
 

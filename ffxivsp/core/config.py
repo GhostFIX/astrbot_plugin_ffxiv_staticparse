@@ -32,7 +32,7 @@ class Settings:
         # 技术包名：只在必须标识程序本身的技术场景使用（例如 FFLogs 的 User-Agent）。
         self.package_name = "FFXIV_StaticParse"
         # 发布版本标记：前端顶栏 / 页脚显示的就是这个字符串（/api/v1/health）。
-        self.version = "0.2.0-astrbot"
+        self.version = "0.2.1-a"
 
         # AstrBot 插件形态：固定管理员模式，无桌面令牌 / 游客概念。
         self.desktop_mode = False

@@ -303,6 +303,37 @@ def set_preview_concurrency(db: Session, value: int | str | None) -> int:
     return concurrency
 
 
+# ---------------- 项目级 DPS 默认口径 ----------------
+# 键：dps_metric_{project_id}；值限 ndps/rdps/adps，未设置 = 跟随全局默认（ndps）。
+
+DPS_METRICS = ("ndps", "rdps", "adps")
+DPS_METRIC_DEFAULT = "ndps"
+
+
+def normalize_dps_metric(value: str | None) -> str | None:
+    """校验口径；None / 空 / 非法值返回 None（= 跟随全局默认）。"""
+    text = str(value or "").strip().lower()
+    return text if text in DPS_METRICS else None
+
+
+def get_dps_metric(db: Session, project_id: int) -> str:
+    row = db.get(AppSetting, f"dps_metric_{project_id}")
+    return normalize_dps_metric(row.value if row else None) or DPS_METRIC_DEFAULT
+
+
+def set_dps_metric(db: Session, project_id: int, value: str | None) -> str:
+    """设置项目默认口径；None / 非法值清除（回落 ndps）。返回生效值。"""
+    key = f"dps_metric_{project_id}"
+    metric = normalize_dps_metric(value)
+    if metric is None:
+        row = db.get(AppSetting, key)
+        if row:
+            db.delete(row)
+        return DPS_METRIC_DEFAULT
+    _upsert(db, key, metric)
+    return metric
+
+
 # ---------------- 项目级上班提醒（AstrBot 插件形态） ----------------
 # 键：reminder_enabled_{project_id} / reminder_hours_before_{project_id} /
 #     reminder_at_all_{project_id}；提醒只推送到绑定该项目的群（插件侧 Store）。

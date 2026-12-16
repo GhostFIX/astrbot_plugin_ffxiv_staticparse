@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>施法分析</title>
+<link rel="stylesheet" href="/render/render.css">
+<style>
+.skill-info { display:flex; gap:12px; align-items:flex-start; margin:4px 0 12px; padding:10px 12px;
+  border:1px solid #e2e4e9; border-radius:8px; background:#fafbfc; }
+.skill-info img.si-ico { width:40px; height:40px; border-radius:6px; }
+.skill-info .nm { font-weight:700; font-size:14px; }
+.skill-info .tp { color:#6b7280; font-size:11.5px; margin:2px 0 4px; }
+.skill-info .ds { color:#4b5563; font-size:11.5px; line-height:1.55; white-space:pre-line; }
+.axis { display:flex; align-items:flex-start; flex-wrap:wrap; row-gap:2px; margin:2px 0; }
+.axis .g { width:26px; height:26px; border-radius:5px; margin-top:6px; }
+.axis .gap { display:flex; align-items:flex-start; justify-content:space-between;
+  width:34px; padding:0 1px; box-sizing:border-box; }
+.axis .gap.ctr { justify-content:center; }
+.axis .og { width:15px; height:15px; border-radius:3px; }
+.ax-strip { border:1px solid #eceef1; border-radius:6px; background:#fff; padding:8px 10px; margin:-2px 0 12px; }
+.ax-strip .ax-label { color:#6b7280; font-size:11px; margin-bottom:6px; }
+.ax-strip .axis { margin-bottom:8px; }
+.counts { margin-top:2px; font-size:11px; color:#9aa0a8; }
+.counts .vec { display:inline-flex; align-items:center; gap:2px; margin-right:10px; }
+.counts .vec img { width:15px; height:15px; border-radius:3px; }
+.trunc { align-self:center; margin:8px 0 0 8px; font-size:11px; padding:2px 8px; border-radius:4px;
+  background:#f3f4f6; color:#8b8f98; border:1px dashed #c9cdd4; }
+.conclusion { margin:10px 0 4px; padding:8px 12px; border-left:3px solid #e86a1a; background:#faf6f2;
+  border-radius:0 6px 6px 0; font-size:12px; line-height:1.7; color:#374151; }
+.ov-table { width:100%; border-collapse:collapse; font-size:12px; }
+.ov-table th { color:#8a91a3; font-weight:500; text-align:left; padding:4px 8px; border-bottom:1px solid #edf0f5; }
+.ov-table td { padding:5px 8px; border-bottom:1px solid #f3f5f8; }
+.ov-table img { width:20px; height:20px; border-radius:4px; vertical-align:-5px; margin-right:6px; }
+.low-ring { fill:none; stroke:#d95f5f; stroke-width:1.6; }
+.gap-note { font-size:10.5px; fill:#b0543f; }
+</style>
+</head>
+<body>
+<div id="app"><div class="empty">加载中…</div></div>
+<script type="module">
+import { params, done, fail, fetchJSON, escapeHtml } from "/render/_common.js";
+import { fmtDate } from "/static/js/ui.js";
+
+function median(values) {
+  const arr = values.filter((v) => v != null).slice().sort((a, b) => a - b);
+  if (!arr.length) return null;
+  const mid = Math.floor(arr.length / 2);
+  return arr.length % 2 ? arr[mid] : (arr[mid - 1] + arr[mid]) / 2;
+}
+
+function rollingMedian(values, size = 7) {
+  const half = Math.floor(size / 2);
+  return values.map((_, index) => {
+    const slice = values.slice(Math.max(0, index - half), Math.min(values.length, index + half + 1))
+      .filter((v) => v != null);
+    return slice.length ? median(slice) : null;
+  });
+}
+
+function pathFor(values, x, y) {
+  let d = "";
+  let pen = false;
+  values.forEach((value, index) => {
+    if (value == null) { pen = false; return; }
+    d += `${pen ? "L" : "M"}${x(index).toFixed(1)},${y(value).toFixed(1)}`;
+    pen = true;
+  });
+  return d;
+}
+
+const GREEN = "#10a37f", ORANGE = "#e8930c", LINE = "#c2410c";
+
+/** 散点 + 7 把移动中位折线；opts.lowIndex 画红圈，opts.noteFor(i) 返回标注文本。 */
+function scatterSVG(series, opts = {}) {
+  const values = series.map((s) => s.value);
+  const nums = values.filter((v) => v != null);
+  if (!nums.length) return '<div class="empty">该身份在当前范围没有施法缓存数据（先在面板发起施法补缺）</div>';
+  const W = 700, H = 210, padL = 46, padR = 14, padT = 16, padB = 30;
+  const pw = W - padL - padR, ph = H - padT - padB;
+  const maxV = Math.max(...nums), minV = Math.min(...nums);
+  const pad = Math.max(1, (maxV - minV) * 0.15);
+  const hi = maxV + pad, lo = minV - pad;
+  const x = (i) => padL + (series.length <= 1 ? pw / 2 : (i / (series.length - 1)) * pw);
+  const y = (v) => padT + (1 - (v - lo) / (hi - lo || 1)) * ph;
+  const parts = [];
+  for (let i = 0; i <= 4; i += 1) {
+    const v = lo + ((hi - lo) * i) / 4;
+    const yy = y(v);
+    parts.push(`<line x1="${padL}" y1="${yy.toFixed(1)}" x2="${padL + pw}" y2="${yy.toFixed(1)}" stroke="#edf0f5"/>`);
+    parts.push(`<text x="${padL - 6}" y="${(yy + 3).toFixed(1)}" text-anchor="end" font-size="10" fill="#8a91a3">${opts.fmtTick ? opts.fmtTick(v) : v.toFixed(0)}</text>`);
+  }
+  const step = Math.max(1, Math.ceil((series.length - 1) / 6));
+  for (let i = 0; i < series.length; i += step) {
+    parts.push(`<text x="${x(i).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10" fill="#8a91a3">${escapeHtml(series[i].label || fmtDate(series[i].date))}</text>`);
+  }
+  parts.push(`<path d="${pathFor(rollingMedian(values), x, y)}" fill="none" stroke="${LINE}" stroke-width="2.6" stroke-linejoin="round"/>`);
+  series.forEach((s, index) => {
+    if (s.value == null) return;
+    const cx = x(index).toFixed(1), cy = y(s.value).toFixed(1);
+    if (opts.lowIndex === index) {
+      parts.push(`<circle cx="${cx}" cy="${cy}" r="7" class="low-ring"/>`);
+    }
+    parts.push(`<circle cx="${cx}" cy="${cy}" r="3" fill="${s.is_kill ? GREEN : ORANGE}"><title>${escapeHtml(s.label || "")} · ${opts.fmtPoint ? opts.fmtPoint(s.value) : s.value}${s.is_kill ? " · 击杀" : ""}</title></circle>`);
+    const note = opts.noteFor ? opts.noteFor(s, index) : "";
+    if (note) {
+      parts.push(`<text x="${Math.min(Number(cx) + 10, W - 120)}" y="${Math.max(Number(cy) - 10, 12)}" class="gap-note">${escapeHtml(note)}</text>`);
+    }
+  });
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;display:block">${parts.join("")}</svg>
+  <div class="trend-legend">
+    <span><i class="lg-dot" style="background:${GREEN}"></i>击杀</span>
+    <span><i class="lg-dot" style="background:${ORANGE}"></i>未过本</span>
+    <span><i class="lg-line" style="border-color:${LINE}"></i>7 把移动中位</span>
+    ${opts.lowIndex != null ? "<span>红圈 = 最低那把</span>" : ""}
+  </div>`;
+}
+
+function statCards(cards) {
+  return `<div class="stat-cards">${cards.map(([k, v, s]) => `
+    <div class="stat-card"><div class="k">${escapeHtml(k)}</div><div class="v">${escapeHtml(v)}</div><div class="s">${escapeHtml(s || "")}</div></div>`).join("")}
+  </div>`;
+}
+
+function iconImg(iconId, cls = "") {
+  return iconId ? `<img class="${cls}" src="/skill-icons/${iconId}.png" alt="">` : "";
+}
+
+/** 紧凑轴条：GCD 大图标，GCD 之间固定 2 个 oGCD 空位（单个居中）。 */
+function axisStrip(sequence, skillMap, opts = {}) {
+  const gcdIds = sequence.filter((id) => (skillMap[id] || {}).kind === "gcd");
+  if (!gcdIds.length) return "";
+  const kindOf = (id) => (skillMap[id] || {}).kind;
+  const img = (id, cls, size) => {
+    const meta = skillMap[id] || {};
+    return meta.icon_id
+      ? `<img class="${cls}" style="width:${size}px;height:${size}px" src="/skill-icons/${meta.icon_id}.png" title="${escapeHtml(meta.name || id)}">`
+      : `<span class="${cls}" style="width:${size}px;height:${size}px" title="${escapeHtml(meta.name || id)}"></span>`;
+  };
+  let html = "";
+  let ogcdBuf = [];
+  const flushGap = () => {
+    const shown = ogcdBuf.slice(0, 2);
+    const cls = shown.length <= 1 ? "gap ctr" : "gap";
+    html += `<span class="${cls}">${shown.map((id) => img(id, "og", 15)).join("")}</span>`;
+    ogcdBuf = [];
+  };
+  sequence.forEach((id) => {
+    if (kindOf(id) === "gcd") {
+      flushGap();
+      html += img(id, "g", 26);
+    } else {
+      ogcdBuf.push(id);
+    }
+  });
+  flushGap();
+  if (opts.truncMs) html += `<span class="trunc">截断 −${Math.round(opts.truncMs / 1000)}s</span>`;
+  return `<div class="axis">${html}</div>`;
+}
+
+function countsLine(sequence, skillMap) {
+  const freq = new Map();
+  sequence.forEach((id) => freq.set(id, (freq.get(id) || 0) + 1));
+  const gcdPart = [], ogcdPart = [];
+  freq.forEach((count, id) => {
+    const meta = skillMap[id] || {};
+    const item = `${escapeHtml(meta.name || `#${id}`)}×${count}`;
+    if (meta.kind === "gcd") gcdPart.push(item); else ogcdPart.push(item);
+  });
+  return `<div class="counts">${gcdPart.join("　")}${ogcdPart.length ? `　<span style="opacity:.7">能力技</span> ${ogcdPart.join("　")}` : ""}</div>`;
+}
+
+function playerTitle(data, phaseLabel) {
+  const p = data.player || {};
+  const who = `${p.name || data.identity || "?"}（${p.job || "?"}${p.position ? " · " + p.position : ""}）`;
+  return `${data.project_name || "项目"}${phaseLabel ? " · " + phaseLabel : ""} · ${who}`;
+}
+
+// ---------------- 各模式渲染 ----------------
+
+async function renderOverview(projectId, phase, identity) {
+  const data = await fetchJSON(`/projects/${projectId}/dps?phase=${phase}&identity=${encodeURIComponent(identity)}`);
+  const rows = (data.abilities || []).slice(0, 12);
+  const series = data.cast_series || [];
+  const iconByKey = {};
+  (data.abilities || []).forEach((a) => { if (a.action_id) iconByKey[a.key] = a.action_id; });
+  // 技能图标需要 icon_id：批量查技能库
+  let iconUrl = {};
+  try {
+    const ids = (data.abilities || []).map((a) => a.action_id).filter(Boolean).join(",");
+    if (ids) {
+      const pack = await fetchJSON(`/skills/100/lookup?ids=${ids}`);
+      (pack.skills || []).forEach((s) => { iconUrl[s.action_id] = s.icon_id; });
+    }
+  } catch { /* 无图标时降级纯文字 */ }
+  const tableRows = rows.map((a) => {
+    const vals = series.map((s) => (s.values || {})[a.key]).filter((v) => v != null);
+    const max = vals.length ? Math.max(...vals) : null;
+    const min = vals.length ? Math.min(...vals) : null;
+    const ico = a.action_id && iconUrl[a.action_id]
+      ? `<img src="/skill-icons/${iconUrl[a.action_id]}.png" alt="">` : "";
+    return `<tr><td>${ico}${escapeHtml(a.name)}</td><td>${a.median_casts ?? "—"}</td>
+      <td>${max ?? "—"}</td><td>${min ?? "—"}</td><td>${a.median_share != null ? a.median_share.toFixed(1) + "%" : "—"}</td></tr>`;
+  }).join("");
+  document.getElementById("app").innerHTML = `
+    <div class="card">
+      <h2>${escapeHtml(playerTitle(data, data.phase_label))}</h2>
+      <div class="chart-title">施法概览 · ${escapeHtml(data.phase_label || ("P" + phase))} · 中位 / 最大 / 最小（近 ${series.length} 把）</div>
+      <table class="ov-table">
+        <tr><th>技能</th><th>中位施法</th><th>最大</th><th>最小</th><th>施法占比</th></tr>
+        ${tableRows || '<tr><td colspan="5" class="empty">暂无施法缓存</td></tr>'}
+      </table>
+      <div class="chart-meta">FF14固定队施法 · 指定技能名看单技能趋势 · 「GCD」看 GCD 利用率 · 「爆发药」看药窗对比</div>
+    </div>`;
+  done();
+}
+
+async function renderGcd(projectId, phase, identity) {
+  const data = await fetchJSON(`/projects/${projectId}/casts/gcd?phase=${phase}&identity=${encodeURIComponent(identity)}`);
+  const series = (data.series || []).map((s) => ({ ...s, value: s.util_pct }));
+  const lowIdx = data.lowest
+    ? series.findIndex((s) => s.fight_id === data.lowest.fight_id) : -1;
+  const cards = [
+    ["GCD 利用率（中位）", data.median != null ? data.median.toFixed(1) + "%" : "—", "覆盖率 ÷ 个人活跃时长"],
+    ["最低那把", data.lowest && data.lowest.util_pct != null ? data.lowest.util_pct.toFixed(1) + "%" : "—",
+      data.lowest ? data.lowest.label : "—"],
+    ["断档把数", `${data.gap_pulls} / ${data.attended}`, `≥ ${(data.threshold_ms / 1000)} 秒断档`],
+    ["场均损失", data.loss_per_pull_ms != null ? (data.loss_per_pull_ms / 1000).toFixed(1) + " s" : "—", "断档总时长 ÷ 把数"],
+  ];
+  document.getElementById("app").innerHTML = `
+    <div class="card">
+      <h2>${escapeHtml(playerTitle(data, "P" + phase))}</h2>
+      ${statCards(cards)}
+      <div class="chart-title">GCD 利用率 · 每把（%）</div>
+      ${scatterSVG(series, {
+        lowIndex: lowIdx >= 0 ? lowIdx : null,
+        fmtTick: (v) => v.toFixed(0),
+        fmtPoint: (v) => v.toFixed(1) + "%",
+        noteFor: (s) => (s.gaps && s.gaps.length)
+          ? `断档 ${s.gaps.length} 处 · 共 ${Math.round(s.gaps.reduce((a, g) => a + g.dur_ms, 0) / 1000)}s` : "",
+      })}
+      <div class="chart-meta">FF14固定队施法 · 断档阈值 ${(data.threshold_ms / 1000)} 秒 · 红圈 = 最低那把 · 悬停散点看断档明细</div>
+    </div>`;
+  done();
+}
+
+async function renderSkill(projectId, phase, identity, actionId) {
+  const data = await fetchJSON(
+    `/projects/${projectId}/casts/skill?phase=${phase}&identity=${encodeURIComponent(identity)}&action_id=${actionId}`);
+  const info = data.info || {};
+  const kindText = info.kind === "gcd" ? "GCD" : info.kind === "ogcd" ? "能力技" : "";
+  const typeLine = [info.class_job, info.learned_level ? info.learned_level + " 级习得" : "",
+    kindText, info.recast_text ? "复唱 " + info.recast_text : "", info.range_text,
+    info.cast_text ? "咏唱 " + info.cast_text : ""].filter(Boolean).join(" · ");
+  const series = (data.series || []).map((s) => ({ ...s, value: s.count }));
+  const maxIdx = data.max ? series.findIndex((s) => s.count === data.max.count) : -1;
+  const minIdx = data.min ? series.findIndex((s) => s.count === data.min.count) : -1;
+  const cards = [
+    ["中位施法", data.median != null ? data.median + " 次" : "—", `${data.attended} 把有数据`],
+    ["最大", data.max ? data.max.count + " 次" : "—", data.max ? `${data.max.label}${data.max.is_kill ? " · 击杀" : ""}` : "—"],
+    ["最小", data.min ? data.min.count + " 次" : "—", data.min ? `${data.min.label}${data.min.is_kill ? " · 击杀" : ""}` : "—"],
+    ["施法占比", data.share_median != null ? data.share_median.toFixed(1) + "%" : "—", "占全部技能施法"],
+  ];
+  document.getElementById("app").innerHTML = `
+    <div class="card">
+      <h2>${escapeHtml(playerTitle(data, "P" + phase))}</h2>
+      <div class="skill-info">
+        ${iconImg(info.icon_id, "si-ico")}
+        <div>
+          <div class="nm">${escapeHtml(data.name)} <span style="font-weight:400;color:#9aa0a8;font-size:12px">${escapeHtml(typeLine)}</span></div>
+          <div class="ds">${escapeHtml((info.description || "").slice(0, 220))}</div>
+        </div>
+      </div>
+      ${statCards(cards)}
+      <div class="chart-title">${escapeHtml(data.name)} · 每把施法次数（散点 + 7 把移动中位）</div>
+      ${scatterSVG(series, {
+        fmtPoint: (v) => v + " 次",
+        noteFor: (s, i) => (i === maxIdx ? "最高" : i === minIdx ? "最低" : ""),
+      })}
+      <div class="chart-meta">FF14固定队施法 · 绿点 = 击杀 · 橙点 = 未过本</div>
+    </div>`;
+  done();
+}
+
+async function renderPotion(projectId, identity) {
+  const data = await fetchJSON(`/projects/${projectId}/potions?identity=${encodeURIComponent(identity)}`);
+  const item = (data.identities || [])[0];
+  if (!item || (!item.groups.length && !item.ungrouped.length)) {
+    document.getElementById("app").innerHTML = `
+      <div class="card">
+        <h2>${escapeHtml(item ? item.name : identity)} · 爆发药窗口</h2>
+        <div class="empty">没有可用的药窗数据：需要先完成施法补缺（v4 缓存），且喝药样本 ≥3 把才排名。</div>
+      </div>`;
+    done();
+    return;
+  }
+  // 以最大组为主视图
+  const main = item.groups.reduce((a, b) => (b.windows > a.windows ? b : a), item.groups[0]);
+  const pct = (n, of) => of ? Math.round(n / of * 100) : 0;
+  const phaseText = Object.entries(item.phase_counts || {}).map(([k, v]) => `${k}×${v}`).join(" · ");
+  const gcdVals = (item.groups.length ? item.groups : []).map((g) => g.median_gcd).filter((v) => v != null);
+  const allWindows = [...(main ? main.detail : []), ...item.ungrouped];
+  const series = allWindows.map((w) => ({
+    date: w.date, label: w.label, is_kill: w.is_kill, value: w.gcd,
+  }));
+  const potionIcon = (() => {
+    const meta = (main.skill_map || {})[main.detail[0] && main.detail[0].potion_id];
+    return meta ? meta.icon_id : 0;
+  })();
+  const axisBox = (group) => {
+    if (!group) return "";
+    const sm = group.skill_map || {};
+    const rows = [
+      ["众数轴", group.modal, ` · ${group.modal.agree}/${group.modal.of} 把一致 · 威力 ${group.modal.potency}`],
+      ["最好", group.best, ` · ${group.best.label} · 威力 ${group.best.potency}`],
+      ["最坏", group.worst, ` · ${group.worst.label} · 威力 ${group.worst.potency}`, true],
+    ].map(([tag, axis, sub]) => `
+      <div class="ax-label"><b>${tag}</b>${escapeHtml(sub)}</div>
+      ${axisStrip(axis.sequence || [], sm)}`).join("");
+    return `<div class="ax-strip">
+      <div class="ax-label"><b>药窗轴对比</b>（${escapeHtml(group.label)} · 间距固定便于对比 · 威力为基准威力合计，不含暴击/直击修正）</div>
+      ${rows}
+      ${countsLine(group.modal.sequence || [], sm)}
+    </div>`;
+  };
+  const modalPct = pct(main.modal.agree, main.modal.of);
+  const conclusion = modalPct >= 70
+    ? `结论：${main.label} 组 ${main.modal.agree}/${main.modal.of} 把与众数轴一致，打法稳定；保持现有轴即可。`
+    : `结论：${main.label} 组与众数轴一致率仅 ${modalPct}%（${main.modal.agree}/${main.modal.of}），建议对照上方最好轴检查能力技穿插与收尾。`;
+  const cards = [
+    ["喝药覆盖", `${item.potion_pulls} / ${item.attended} 把`,
+      item.attended > item.potion_pulls ? `有 ${item.attended - item.potion_pulls} 把未喝药` : "每把都喝"],
+    ["均瓶 / 瓶落 P", item.avg_bottles != null ? item.avg_bottles + " 瓶/把" : "—",
+      `共 ${item.bottles} 瓶${phaseText ? " · " + phaseText : ""}`],
+    ["药内 GCD（中位）", main.median_gcd != null ? main.median_gcd + "" : "—",
+      `本组 ${main.windows} 把${main.truncated ? ` · 截断 ${main.truncated} 把` : ""}`],
+    ["众数轴一致率", `${main.modal.agree} / ${main.modal.of}`, main.label],
+  ];
+  document.getElementById("app").innerHTML = `
+    <div class="card">
+      <h2>${escapeHtml((data.project_name || "项目") + " · " + item.name + (item.position ? `（${item.job || "?"} · ${item.position}）` : ""))} · 近 ${item.attended} 把</h2>
+      <div class="skill-info">
+        ${iconImg(potionIcon, "si-ico")}
+        <div>
+          <div class="nm">爆发药窗口（战斗级） <span style="font-weight:400;color:#9aa0a8;font-size:12px">（喝药起 ${(data.window_ms / 1000)} 秒）</span></div>
+          <div class="tp">按喝药时刻自动分组 · ${item.groups.length} 个可排名组 · 未分组 ${item.ungrouped.length} 把</div>
+        </div>
+      </div>
+      ${axisBox(main)}
+      ${statCards(cards)}
+      <div class="conclusion">${escapeHtml(conclusion)}</div>
+      <div class="chart-title">药内 GCD 数 · 每把（散点 + 7 把移动中位）</div>
+      ${scatterSVG(series, { fmtPoint: (v) => v + " 个" })}
+      <div class="chart-meta">FF14固定队施法 · 窗口 = 喝药起 ${(data.window_ms / 1000)} 秒 · 跨组对比请用面板「爆发药（战斗级）」区块</div>
+    </div>`;
+  done();
+}
+
+async function main() {
+  const q = params();
+  const projectId = q.get("project");
+  if (!projectId) throw new Error("缺少 project 参数");
+  const phase = q.get("phase") || "";
+  const identity = q.get("identity") || "";
+  const mode = q.get("mode") || "";
+  if (mode === "potion") return renderPotion(projectId, identity);
+  if (!phase || !identity) throw new Error("缺少 phase / identity 参数");
+  if (mode === "skill") {
+    const actionId = q.get("action_id") || "";
+    if (!actionId) throw new Error("skill 模式缺少 action_id");
+    return renderSkill(projectId, phase, identity, actionId);
+  }
+  if (mode === "gcd") return renderGcd(projectId, phase, identity);
+  return renderOverview(projectId, phase, identity);
+}
+
+main().catch((err) => fail(err && err.message));
+</script>
+</body>
+</html>

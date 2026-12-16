@@ -13,6 +13,7 @@ from ..models import (
     Character, Fight, FightParticipant, RosterAssignment, now_ms,
 )
 from .assignments import assignments_by_identity_for_day, create_assignment
+from .fight_identity import build_fight_views
 from .jobs import canonical_job, job_display, job_role, job_sort_key
 from .jobicons import icon_for_identity
 from .labels import identity_label as identity_display_label
@@ -244,6 +245,36 @@ def _comp_hash(ids: set[int]) -> str | None:
     return hashlib.sha1(raw).hexdigest()[:16]
 
 
+def unregistered_fights_by_character(db: Session, project_id: int) -> dict[int, int]:
+    """{character_id: 以未登记身份出现的战斗场数}（与场次页 assignment_status 同口径）。
+
+    「未登记身份」= 该角色的参战行按严格匹配（战斗当天在队 + 职业一致）
+    落不到任何名册 assignment：当天不在队 / 职业对不上（换职业、改名期、
+    补录遗漏）。路人（character_id 为空）不在此统计，他们走候选补录流程。
+    """
+    fights = list(db.scalars(
+        select(Fight).where(Fight.project_id == project_id, Fight.is_trash == 0)
+    ))
+    if not fights:
+        return {}
+    views = build_fight_views(db, project_id, fights)
+    rows = db.execute(
+        select(FightParticipant.fight_id, FightParticipant.actor_id,
+               FightParticipant.character_id)
+        .where(FightParticipant.fight_id.in_([int(fight.id) for fight in fights]))
+    ).all()
+    out: dict[int, int] = {}
+    for fight_id, actor_id, character_id in rows:
+        if character_id is None:
+            continue
+        view = views.get(int(fight_id))
+        if view is None or int(actor_id) in (view.get("matched_by_actor") or {}):
+            continue
+        key = int(character_id)
+        out[key] = out.get(key, 0) + 1
+    return out
+
+
 # ---------------------------------------------------------------- 名册出参（0.2.0）
 
 def add_roster_from_logs(db: Session, project_id: int, items: list,
@@ -339,6 +370,7 @@ def roster_payload(db: Session, project_id: int, day: str | None = None) -> list
     today = day or local_date(now_ms())
     jobs_map = roster_jobs(db, project_id)
     spans = identity_spans(db, project_id)
+    unregistered = unregistered_fights_by_character(db, project_id)
     # 当前（today / 指定日期）生效的手动安排，随名册一起返回给前端。
     current_assignments = assignments_by_identity_for_day(db, project_id, today)
     rows = db.execute(
@@ -396,6 +428,8 @@ def roster_payload(db: Session, project_id: int, day: str | None = None) -> list
             "icon_kind": icon["kind"],
             "icon_label": icon["label"],
             "tenure": tenure_rows,
+            # 该角色以未登记身份出现的战斗场数（0 = 不显示徽标）。
+            "unregistered_fights": int(unregistered.get(character_id, 0)),
             # 当天生效的手动安排（没有时全部为 None）。
             "assignment_id_current": assignment_bucket.get("id"),
             "assignment_kind": assignment_bucket.get("kind") or kind,

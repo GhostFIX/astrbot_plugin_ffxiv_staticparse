@@ -27,6 +27,24 @@ def skills_manifest() -> dict:
     return _read_json(SKILLS_DIR / "manifest.json")
 
 
+# 注意：本路由必须声明在 /skills/{level} 之前，否则 "items" 会被
+# {level}: int 先匹配并返回 422。
+@router.get("/skills/items/lookup")
+def item_lookup(ids: str = Query("")) -> dict:
+    """道具库查询（爆发药等）：FFLogs Casts 里道具 cast 的 guid 是物品 ID。
+
+    数据由 tools/skilldb/import_items.py 生成；未生成时返回 404，
+    前端按无道具数据降级（施法列表不显示道具行）。
+    """
+    data = _read_json(SKILLS_DIR / "items.json")
+    rows = data.get("items") if isinstance(data, dict) else data
+    wanted = {int(item) for item in ids.split(",") if item.strip().isdigit()}
+    if not wanted:
+        return {"items": []}
+    found = [row for row in (rows or []) if int(row.get("item_id") or 0) in wanted]
+    return {"items": found}
+
+
 @router.get("/skills/{level}")
 def skills_for_level(level: int) -> dict:
     if level not in LEVELS:

@@ -303,6 +303,8 @@ class RosterItemOut(BaseModel):
     position_inferred: bool = False
     # 今天是否在队（assignment 日期判定）
     in_team: bool = True
+    # 该角色以未登记身份出现的战斗场数（名册页「未登记 ×N」徽标，0 = 不显示）。
+    unregistered_fights: int = 0
     # 旧口径别名：joined_on / left_on（left_on 结束日不含）。
     joined_on: str | None = None
     left_on: str | None = None
@@ -386,6 +388,8 @@ class ProjectPrefsIn(BaseModel):
     reminder_enabled: bool | None = None
     reminder_hours_before: int | None = Field(default=None, ge=1, le=72)
     reminder_at_all: bool | None = None
+    # DPS 默认口径（ndps/rdps/adps）；null / 非法值 = 清除，回落全局默认 ndps。
+    dps_metric: str | None = Field(default=None, max_length=8)
 
 
 class ProjectPrefsOut(BaseModel):
@@ -408,6 +412,8 @@ class ProjectPrefsOut(BaseModel):
     reminder_enabled: bool = True
     reminder_hours_before: int = 2
     reminder_at_all: bool = False
+    # DPS 默认口径（ndps/rdps/adps）；未设置 = ndps。
+    dps_metric: str = "ndps"
 
 
 class ProjectLinkIn(BaseModel):

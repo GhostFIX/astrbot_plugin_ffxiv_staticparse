@@ -38,9 +38,12 @@ from ..services.positions import normalize_position
 from ..services.project_links import create_link, delete_link, list_links
 from ..services.prefs import (
     get_day_one, get_duty_level, get_encounter_display_name, get_encounter_id, get_encounter_name,
-    get_phase_threshold, get_reminder_at_all, get_reminder_enabled, get_reminder_hours_before,
+    get_dps_metric, normalize_dps_metric, get_phase_threshold, get_reminder_at_all,
+    get_reminder_enabled,
+    get_reminder_hours_before,
     get_schedule_grace_minutes, get_timeline_overlap_days, get_zone,
-    normalize_day_one, normalize_phase_threshold, normalize_zone, set_day_one, set_duty_level,
+    normalize_day_one, normalize_phase_threshold, normalize_zone, set_day_one, set_dps_metric,
+    set_duty_level,
     set_encounter, set_encounter_display_name, set_phase_threshold, set_reminder_at_all,
     set_reminder_enabled, set_reminder_hours_before, set_schedule_grace_minutes,
     set_timeline_overlap_days, set_zone,
@@ -684,6 +687,11 @@ def put_project_prefs(project_id: int, body: ProjectPrefsIn,
         set_reminder_hours_before(db, project_id, body.reminder_hours_before)
     if "reminder_at_all" in fields:
         set_reminder_at_all(db, project_id, body.reminder_at_all)
+    if "dps_metric" in fields:
+        # 0.2.0：项目默认 DPS 口径；显式非法值 422，null = 清除回落 ndps。
+        if body.dps_metric is not None and normalize_dps_metric(body.dps_metric) is None:
+            raise HTTPException(status_code=422, detail="口径只支持 ndps/rdps/adps")
+        set_dps_metric(db, project_id, body.dps_metric)
     if day_one_changed:
         generate_historical(db, project_id)
     audit(db, "project.prefs", "project", project_id,
@@ -691,7 +699,8 @@ def put_project_prefs(project_id: int, body: ProjectPrefsIn,
                   f"phase_threshold={get_phase_threshold(db, project_id)} "
                   f"zone={get_zone(db, project_id)!r} "
                   f"encounter={get_encounter_id(db, project_id)} "
-                  f"encounter_display={get_encounter_display_name(db, project_id)!r}"))
+                  f"encounter_display={get_encounter_display_name(db, project_id)!r} "
+                  f"dps_metric={get_dps_metric(db, project_id)}"))
     db.commit()
     return _prefs_out(db, project_id)
 
@@ -787,4 +796,5 @@ def _prefs_out(db: Session, project_id: int) -> ProjectPrefsOut:
         reminder_enabled=get_reminder_enabled(db, project_id),
         reminder_hours_before=get_reminder_hours_before(db, project_id),
         reminder_at_all=get_reminder_at_all(db, project_id),
+        dps_metric=get_dps_metric(db, project_id),
     )

@@ -1,0 +1,195 @@
+"""二期施法分析引擎单测：GCD 利用率 / 断档热图 / 药窗分组排名。
+
+直接构造 PullCasts 替身（SimpleNamespace），不走 DB。
+运行（venv python）：python -m unittest scripts.test_analysis -v
+"""
+
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from ffxivsp.services import analysis  # noqa: E402
+
+REPO_SKILLS = Path(__file__).resolve().parent.parent / "data" / "skills"
+
+
+def _real_ids() -> tuple[int, int, int, int]:
+    """从 100 档技能包取真实 (GCD, GCD, oGCD, 爆发药 item) id。"""
+    import json
+    rows = json.loads((REPO_SKILLS / "100" / "skills.json").read_text(encoding="utf-8"))
+    rows = rows.get("skills", rows)
+    gcd = [int(r["action_id"]) for r in rows
+           if r.get("action_category") in (2, 3) and not r.get("is_pvp")]
+    ogcd = [int(r["action_id"]) for r in rows
+            if r.get("action_category") == 4 and not r.get("is_pvp")]
+    items = json.loads((REPO_SKILLS / "items.json").read_text(encoding="utf-8"))
+    items = items.get("items", items)
+    potion = int(items[0]["item_id"])
+    return gcd[0], gcd[1], ogcd[0], potion
+
+
+GCD_A, GCD_B, OGCD_A, POTION = _real_ids()
+LEVEL = 100
+
+
+def make_window(start=0, end=120_000, phase=3):
+    return SimpleNamespace(start_ms=start, end_ms=end, phase=phase)
+
+
+def make_pull(fid, logs, identities, start=0, end=120_000, phase=3,
+              dur_ms=400_000):
+    fight = SimpleNamespace(id=fid, start_at=1_700_000_000_000 + fid * 600_000,
+                            dur_ms=dur_ms, is_kill=1)
+    row = SimpleNamespace()
+    return analysis.PullCasts(
+        fight=fight, window=make_window(start, end, phase), row=row, level=LEVEL,
+        identities=identities, logs=logs, abilities={},
+    )
+
+
+def idents(*specs):
+    """specs: (key, actor_id, position)；active_ms 给满窗口。"""
+    return {key: {"actor_id": aid, "name": key, "server": "s", "job": "BLM",
+                  "position": pos, "active_ms": 120_000}
+            for key, aid, pos in specs}
+
+
+def uniform_log(start, end, cycle=2500, aids=(GCD_A, GCD_B)):
+    """满覆盖 GCD 时间流（首尾贴窗），每 4 个插一个能力技。"""
+    events = []
+    i = 0
+    t = start
+    while t <= end - cycle:
+        events.append((t, aids[i % len(aids)]))
+        i += 1
+        if i % 4 == 0:
+            events.append((t + 800, OGCD_A))
+        t += cycle
+    return events
+
+
+class TestGcdAnalysis(unittest.TestCase):
+    def test_full_coverage(self):
+        log = uniform_log(0, 120_000)
+        result = analysis.gcd_analysis(log, make_window(), 120_000, LEVEL)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["util_pct"], 100.0)
+        self.assertEqual(result["gaps"], [])
+
+    def test_gaps_detected(self):
+        log = uniform_log(0, 120_000)
+        # 手动制造 30~40s 断档：删掉落在区间的 GCD 事件。
+        log = [(t, a) for t, a in log
+               if not (30_000 <= t <= 40_000 and a in (GCD_A, GCD_B))]
+        result = analysis.gcd_analysis(log, make_window(), 120_000, LEVEL)
+        self.assertTrue(result["gaps"])
+        seg = result["gaps"][0]
+        self.assertGreaterEqual(seg["start_rel_ms"], 25_000)
+        self.assertGreaterEqual(seg["dur_ms"], 5000)
+        self.assertLess(result["util_pct"], 98.0)
+
+
+class TestGapsHeatmap(unittest.TestCase):
+    def _pull(self, fid, d2_gap, others_gap, phase_start=0):
+        logs = {}
+        events_d = uniform_log(phase_start, phase_start + 120_000)
+        if d2_gap:
+            events_d = [(t, a) for t, a in events_d
+                        if not (phase_start + 32_000 <= t <= phase_start + 41_000
+                                and a in (GCD_A, GCD_B))]
+        logs[2] = events_d   # D2 演员
+        for aid in (1, 3):   # D1 / D3：机制行需要全员同桶断档
+            events_o = uniform_log(phase_start, phase_start + 120_000)
+            if others_gap:
+                events_o = [(t, a) for t, a in events_o
+                            if not (phase_start + 60_000 <= t <= phase_start + 69_000
+                                    and a in (GCD_A, GCD_B))]
+            logs[aid] = events_o
+        return make_pull(fid, logs, idents(("d1", 1, "D1"), ("d2", 2, "D2"), ("d3", 3, "D3")))
+
+    def test_alert_and_mechanism(self):
+        pulls = [self._pull(i, d2_gap=i in (1, 2, 3, 5), others_gap=i in (1, 2, 3))
+                 for i in range(1, 7)]
+        data = analysis.gaps_heatmap(pulls)
+        self.assertIsNotNone(data)
+        buckets = {r["bucket"]: r for r in data["rows"]}
+        # D2 断档桶（+0:30）应触发提醒
+        self.assertTrue(any(a["identity_key"] == "d2" for a in data["alerts"]),
+                        f"alerts={data['alerts']}")
+        # 全团集体断档桶应标记为机制行
+        mech_buckets = [b for b, r in buckets.items() if r["is_mechanism"]]
+        self.assertTrue(mech_buckets)
+        # 机制行不产生提醒
+        for a in data["alerts"]:
+            self.assertFalse(buckets[a["bucket"]]["is_mechanism"])
+
+    def test_too_few_pulls(self):
+        pulls = [self._pull(i, d2_gap=True, others_gap=False) for i in range(1, 4)]
+        self.assertIsNone(analysis.gaps_heatmap(pulls))
+
+
+class TestPotionGrouping(unittest.TestCase):
+    def _window(self, fid, t_ms, sequence, potency, trunc=0, phase=2):
+        return {"identity_key": "d4", "fight_id": fid, "label": f"12-{fid:02d} 第{fid}把",
+                "date": 1_700_000_000_000 + fid * 600_000, "is_kill": True,
+                "t_ms": t_ms, "phase": phase, "trunc_ms": trunc,
+                "gcd": sum(1 for a in sequence if a in (GCD_A, GCD_B)),
+                "ogcd": sum(1 for a in sequence if a == OGCD_A),
+                "potency": potency, "sequence": sequence, "potion_id": POTION,
+                "level": LEVEL}
+
+    def test_cluster_split_and_ungrouped(self):
+        wins = [self._window(1, 100_000, [GCD_A, GCD_A], 1000),
+                self._window(2, 110_000, [GCD_A, GCD_A], 1000),
+                self._window(3, 115_000, [GCD_A, GCD_A], 1000),
+                self._window(4, 300_000, [GCD_A], 500),
+                self._window(5, 305_000, [GCD_A], 500)]
+        groups, ungrouped = analysis._cluster_windows(wins)
+        self.assertEqual(len(groups), 1)          # >20s 切组
+        self.assertEqual(len(ungrouped), 2)         # 小组 <3 归未分组
+
+    def test_summarize_modal_best_worst(self):
+        seq_main = [GCD_A, OGCD_A, GCD_B]
+        wins = [self._window(i, 100_000 + i * 1000, seq_main, 1200) for i in (1, 2, 3)]
+        wins.append(self._window(4, 104_000, [GCD_B, GCD_A, GCD_A, OGCD_A], 900))
+        summaries, _un = analysis._cluster_windows(wins)
+        summary = summaries[0]
+        self.assertEqual(summary["modal"]["agree"], 3)
+        self.assertEqual(summary["modal"]["of"], 4)
+        self.assertEqual(list(summary["modal"]["sequence"]), seq_main)
+        self.assertEqual(summary["best"]["potency"], 1200)
+        self.assertEqual(summary["worst"]["potency"], 900)
+
+    def test_truncated_excluded_from_ranking_pool(self):
+        seq = [GCD_A, GCD_A]
+        wins = [self._window(i, 100_000 + i * 1000, seq, 1000 + i * 100) for i in (1, 2)]
+        wins.append(self._window(3, 103_000, seq, 50_000, trunc=28_000))
+        summaries, _un = analysis._cluster_windows(wins)
+        summary = summaries[0]
+        # 截断把（威力虚高 50000）不得进 best/worst 排名池
+        self.assertNotEqual(summary["best"]["potency"], 50_000)
+        self.assertEqual(summary["truncated"], 1)
+
+
+class TestSkillOverview(unittest.TestCase):
+    def test_median_max_min(self):
+        pulls = []
+        for fid in range(1, 5):
+            log = uniform_log(0, 120_000)
+            if fid == 2:
+                # 第 2 把后半不打了 → 该技能次数偏低
+                log = [(t, a) for t, a in log if t < 60_000]
+            if fid == 3:
+                log = log + [(119_000, GCD_B), (119_500, GCD_B)]  # 第 3 把多打 2 个
+            pulls.append(make_pull(fid, {9: log}, idents(("d1", 9, "D1"))))
+        data = analysis.phase_skill_overview(pulls, "d1", GCD_B)
+        self.assertEqual(data["attended"], 4)
+        self.assertLess(data["min"]["count"], data["median"])
+        self.assertGreater(data["max"]["count"], data["median"])
+
+
+if __name__ == "__main__":
+    unittest.main()

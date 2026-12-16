@@ -1804,6 +1804,13 @@ export function rosterTableHTML(roster, canEdit, assignments = [], options = {})
     const parentStatus = group.in_team
       ? `<span class="badge ok">在队</span>`
       : `<span class="badge">不在队</span>`;
+    // 未登记身份：该角色有名册身份，但部分战斗记录落不到任何身份
+    // （当天不在队 / 职业不一致）；同角色多条 assignment 取最大值。
+    const unregisteredFights = group.rows.reduce(
+      (max, row) => Math.max(max, Number(row.unregistered_fights) || 0), 0);
+    const unregisteredBadge = unregisteredFights > 0
+      ? `<span class="badge warn" data-tip="有 ${unregisteredFights} 场战斗未匹配到名册身份（当天不在队或职业不一致），可在场次 / 考勤页核对这些记录">未登记 ×${unregisteredFights}</span>`
+      : "";
     const parent = `<tr class="roster-parent-row" data-roster-row data-roster-group="${index}"
       data-search="${esc(search)}" data-positions="${esc([...positions].join(" "))}"
       data-jobs="${esc([...jobs].join(","))}">
@@ -1836,7 +1843,7 @@ export function rosterTableHTML(roster, canEdit, assignments = [], options = {})
         </div>
       </td>
       <td class="roster-status-cell">
-        <span class="roster-status-inline">${parentStatus}
+        <span class="roster-status-inline">${parentStatus}${unregisteredBadge}
           ${canEdit && group.character_id != null ? `<button class="btn sm ghost roster-member-edit"
             type="button" data-member-edit="${esc(group.character_id)}" data-roster-group="${index}"
             aria-label="编辑在队状态" data-tip="编辑在队状态 / 时间 / 删除角色"><svg class="btn-ico" viewBox="0 0 16 16"

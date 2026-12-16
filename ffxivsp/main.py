@@ -18,7 +18,8 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from .api import (
-    auth, backup, characters, day_notes, dps, fights, jobs, phase,
+    auth, backup, characters, day_notes, casts,
+    dps, fights, jobs, phase,
     planning, projects, report, reports, schedule, skills, stats, system, watches,
 )
 from .core.config import settings
@@ -85,6 +86,7 @@ app.include_router(planning.router, prefix="/api/v1")
 app.include_router(day_notes.router, prefix="/api/v1")
 app.include_router(fights.router, prefix="/api/v1")
 app.include_router(dps.router, prefix="/api/v1")
+app.include_router(casts.router, prefix="/api/v1")
 app.include_router(skills.router, prefix="/api/v1")
 app.include_router(stats.router, prefix="/api/v1")
 app.include_router(report.router, prefix="/api/v1")
