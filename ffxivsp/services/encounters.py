@@ -241,6 +241,24 @@ def project_encounter_options(db: Session, project_id: int) -> list[dict]:
     ]
 
 
+def restrict_project_fights(db: Session, project_id: int, encounter_id: int) -> int:
+    """副本限制保存时：软删除项目中所有非所选副本的战斗（is_trash=1）。
+
+    与导入时的战斗级过滤同口径。统计读数只取 is_trash=0，被排除的战斗不再
+    污染进度 / DPS；取消限制后重导相关报告即可恢复（import 会按
+    ``encounterID==0`` 规则重置 is_trash）。
+    """
+    rows = db.scalars(select(Fight).where(
+        Fight.project_id == project_id,
+        Fight.is_trash == 0,
+        Fight.encounter_id.is_not(None),
+        Fight.encounter_id != int(encounter_id),
+    )).all()
+    for row in rows:
+        row.is_trash = 1
+    return len(rows)
+
+
 def content_type_label(content_type: str | None) -> str:
     """内容类型 -> 中文标签；未知类型原样返回（可能是空串）。"""
     text = (content_type or "").strip()

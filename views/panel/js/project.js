@@ -4503,7 +4503,7 @@ async function renderSettings(el, project, me, reportPage = 1) {
           </div>
           <div class="settings-sub">
             <h3 class="settings-subhead">副本与显示名</h3>
-            <p class="muted sm">来自本项目已导入报告的副本。选中后：报告列表、日志监控自动导入、批量导入与直接导入都只使用该副本；留空 = 不过滤。在「从上传者选择」弹窗里选择副本也会保存到这里。</p>
+            <p class="muted sm">来自本项目已导入报告的副本。选中后：报告列表、日志监控自动导入、批量导入与直接导入都只使用该副本；进度、DPS 等统计也只统计该副本的战斗（保存时会把已导入的其他副本战斗排除出统计，取消限制后重导相关报告即可恢复）。留空 = 不过滤。在「从上传者选择」弹窗里选择副本也会保存到这里。</p>
             <div class="row" style="margin-top:10px;align-items:center">
               <select id="encounter-select" style="min-width:260px">
                 <option value="">不过滤（全部副本）</option>

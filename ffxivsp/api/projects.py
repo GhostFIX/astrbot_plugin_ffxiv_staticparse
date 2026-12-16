@@ -24,7 +24,7 @@ from ..services.members import (
 )
 from ..services.encounters import (
     encounter_label_cn, project_encounter_fields, project_encounter_fields_for,
-    project_encounter_options,
+    project_encounter_options, restrict_project_fights,
 )
 from ..services.attendance import project_day_one
 from ..services.jobs import job_role
@@ -669,6 +669,10 @@ def put_project_prefs(project_id: int, body: ProjectPrefsIn,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if "encounter_id" in fields and body.encounter_id is not None:
+            # 战斗级生效：保存副本限制时软删除存量中其他副本的战斗（is_trash=1），
+            # 进度 / DPS 统计立即排除；取消限制后重导相关报告即可恢复。
+            restrict_project_fights(db, project_id, int(body.encounter_id))
     if "encounter_display_name" in fields:
         # 0.2.0-beta2：自定义副本显示名；与副本筛选相互独立（空字符串 = 清除）
         set_encounter_display_name(db, project_id, body.encounter_display_name)
