@@ -239,7 +239,7 @@ async function renderGcd(projectId, phase, identity, range) {
     ["GCD 利用率（中位）", data.median != null ? data.median.toFixed(1) + "%" : "—", "覆盖率 ÷ 个人活跃时长"],
     ["最低那把", data.lowest && data.lowest.util_pct != null ? data.lowest.util_pct.toFixed(1) + "%" : "—",
       data.lowest ? data.lowest.label : "—"],
-    ["断档把数", `${data.gap_pulls} / ${data.attended}`, `断档 > 技能复唱 + 0.15s（约 ${(data.threshold_ms / 1000)} 秒）`],
+    ["断档把数", `${data.gap_pulls} / ${data.attended}`, `相邻 GCD 间隔 ≥ ${(data.threshold_ms / 1000)} 秒记断档`],
     ["场均损失", data.loss_per_pull_ms != null ? (data.loss_per_pull_ms / 1000).toFixed(1) + " s" : "—", "断档总时长 ÷ 把数"],
   ];
   // 断档记录走前端同款「提醒行」，不在图上标注：对比同段队友后，只列出
@@ -264,7 +264,7 @@ async function renderGcd(projectId, phase, identity, range) {
         </div>`
       : (data.gap_pulls > 0
         ? `<div class="gap-detail"><div class="gap-line ok">该范围无「本人集中断档」提醒（出现的断档均为全团集体行为或未达集中阈值）</div></div>`
-        : `<div class="gap-detail"><div class="gap-line ok">该范围 ${data.attended} 把均未出现超过「复唱 + 0.15s」（约 ${(data.threshold_ms / 1000)} 秒）的断档 🎉</div></div>`);
+        : `<div class="gap-detail"><div class="gap-line ok">该范围 ${data.attended} 把均未出现 ≥ ${(data.threshold_ms / 1000)} 秒断档 🎉</div></div>`);
   }
   document.getElementById("app").innerHTML = `
     <div class="card">
@@ -277,7 +277,7 @@ async function renderGcd(projectId, phase, identity, range) {
         fmtPoint: (v) => v.toFixed(1) + "%",
       })}
       ${alertDetail}
-      <div class="chart-meta">FF14固定队GCD · 断档阈值 = 中位复唱 + 0.15s（约 ${(data.threshold_ms / 1000)} 秒）· 红圈 = 最低那把 · 时间范围 ${rangeLabel(range)}（以最后一场战斗为基准）</div>
+      <div class="chart-meta">FF14固定队GCD · 利用率按 GCD 占用时长（对齐 xivanalysis）· 断档 = 相邻 GCD 间隔 ≥ ${(data.threshold_ms / 1000)} 秒（粗粒度事件口径）· 红圈 = 最低那把 · 时间范围 ${rangeLabel(range)}（以最后一场战斗为基准）</div>
     </div>`;
   done();
 }

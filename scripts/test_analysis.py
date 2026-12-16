@@ -196,18 +196,16 @@ class TestAbcAlignment(unittest.TestCase):
         return events
 
     def test_hardcast_chain_full_coverage_no_false_gaps(self):
-        """读条链：占用 = max(吟唱+动画锁, 复唱) = 3.6s，连续读条不构成断档。
+        """读条链：占用 = max(吟唱+动画锁, 复唱) = 3.6s。
 
         33 个 GCD @3600ms：首个 @0 按预读计 100ms（0-3500+3600），
-        覆盖 = 100 + 32×3600 = 115300 → 96.08；仅末尾空转 1 个断档。
+        覆盖 = 100 + 32×3600 = 115300 → 96.08；间隔 3.6s < 6s 无断档。
         """
         log = self._uniform(self.HARDCAST, 3600)
         result = analysis.gcd_analysis(log, make_window(), 120_000, LEVEL)
         self.assertIsNotNone(result)
         self.assertEqual(result["util_pct"], 96.08)
-        self.assertEqual(result["gaps"],
-                         [{"start_ms": 115_700, "start_rel_ms": 115_700,
-                           "dur_ms": 1800}])
+        self.assertEqual(result["gaps"], [])
 
     def test_caster_tax_and_long_recast(self):
         """红宝石毁荡：吟唱 2.8s(≥2.5 → +100ms 税) 复唱 3.0s → 占用 3.0s；
@@ -221,9 +219,7 @@ class TestAbcAlignment(unittest.TestCase):
         log = self._uniform(25817, 3100)
         result = analysis.gcd_analysis(log, make_window(), 120_000, LEVEL)
         self.assertEqual(result["util_pct"], 92.67)
-        self.assertEqual(result["gaps"],
-                         [{"start_ms": 115_200, "start_rel_ms": 115_200,
-                           "dur_ms": 1800}])
+        self.assertEqual(result["gaps"], [])
 
     def test_speed_factor_from_instant_gaps(self):
         """瞬发 2.31s 间隔 → 速度系数 0.924（cycle_ms≈2310），不构成断档；
@@ -231,9 +227,7 @@ class TestAbcAlignment(unittest.TestCase):
         log = self._uniform(self.INSTANT_A, 2310)
         result = analysis.gcd_analysis(log, make_window(), 120_000, LEVEL)
         self.assertAlmostEqual(result["cycle_ms"], 2310, delta=5)
-        self.assertEqual(result["gaps"],
-                         [{"start_ms": 115_500, "start_rel_ms": 115_500,
-                           "dur_ms": 2190}])
+        self.assertEqual(result["gaps"], [])
         self.assertAlmostEqual(result["util_pct"], 98.17, places=1)
 
     def test_downtime_denominator_and_exclusions(self):
@@ -250,24 +244,42 @@ class TestAbcAlignment(unittest.TestCase):
         self.assertEqual(result["util_pct"], 99.54)
 
     def test_slidecast_offset(self):
-        """硬读条后 2.6s 接瞬发：滑读条窗 500→2600 = 2100 < 2650 不构成断档；
-        链中 0 断档，仅末尾空转 1 个断档（起点 = 最后 cast @10400）。"""
+        """硬读条后 2.6s 接瞬发等短间隔链：利用率口径正常，间隔 <6s 无断档。"""
         log = [(0, self.HARDCAST), (2600, self.INSTANT_A),
                (5200, self.INSTANT_A), (7800, self.INSTANT_A),
                (10400, self.INSTANT_A)]
         result = analysis.gcd_analysis(log, make_window(0, 120_000), 120_000, LEVEL)
-        self.assertEqual(len(result["gaps"]), 1)
-        self.assertEqual(result["gaps"][0]["start_rel_ms"], 10_400)
+        self.assertEqual(result["gaps"], [])
 
-    def test_slidecast_gap_after_delay(self):
-        """硬读条后 4s 才接瞬发：窗 = 4500-500=4000 > 2650 → 断档 1500。"""
-        log = [(0, self.HARDCAST), (4500, self.INSTANT_A),
-               (7000, self.INSTANT_A), (9500, self.INSTANT_A),
-               (12000, self.INSTANT_A)]
+    def test_gap_fixed_six_second_threshold(self):
+        """断档（旧模型）：相邻 GCD 完成事件间隔 ≥6s 记一个，
+        时长 = 间隔 − 该把中位间隔。"""
+        log = [(0, self.INSTANT_A), (2500, self.INSTANT_A), (9000, self.INSTANT_A),
+               (11500, self.INSTANT_A), (14000, self.INSTANT_A)]
         result = analysis.gcd_analysis(log, make_window(0, 120_000), 120_000, LEVEL)
-        seg = result["gaps"][0]
-        self.assertEqual(seg["start_rel_ms"], 500)
-        self.assertEqual(seg["dur_ms"], 1500)
+        self.assertEqual(result["gaps"],
+                         [{"start_ms": 2500, "start_rel_ms": 2500,
+                           "dur_ms": 4000}])  # 6500 − 中位间隔 2500
+
+    def test_gap_below_threshold_ignored(self):
+        """5.9s 间隔（含读条占用的间隔）< 6s 不断档。"""
+        log = [(0, self.HARDCAST), (5900, self.HARDCAST), (11800, self.HARDCAST)]
+        result = analysis.gcd_analysis(log, make_window(0, 120_000), 120_000, LEVEL)
+        self.assertEqual(result["gaps"], [])
+
+    def test_gap_overlapping_downtime_excluded(self):
+        """断档与 downtime 重叠 → 剔除（转阶段/无敌不算个人断档）。"""
+        log = [(0, self.INSTANT_A), (2500, self.INSTANT_A), (9000, self.INSTANT_A),
+               (11500, self.INSTANT_A), (14000, self.INSTANT_A)]
+        result = analysis.gcd_analysis(log, make_window(0, 120_000), 120_000, LEVEL,
+                                       down=[[3000, 9500]])
+        self.assertEqual(result["gaps"], [])
+
+    def test_no_trailing_window(self):
+        """末尾空转不计断档（粗粒度事件口径：只看相邻 GCD 间隔）。"""
+        log = [(t, self.INSTANT_A) for t in range(0, 90_001, 2500)]
+        result = analysis.gcd_analysis(log, make_window(0, 120_000), 120_000, LEVEL)
+        self.assertEqual(result["gaps"], [])
 
     def test_precast_and_end_clamp(self):
         """开场预读（读条起点在窗口前）与结尾截断。"""
@@ -278,9 +290,8 @@ class TestAbcAlignment(unittest.TestCase):
         result = analysis.gcd_analysis(log, make_window(), 120_000, LEVEL)
         self.assertIsNotNone(result["util_pct"])
 
-    def test_softcast_closes_at_begincast(self):
-        """软读条（吟唱 1.5s < 2.5s，如召唤毁荡）也关闭于 begincast：
-        瞬发后 3.0s 接软读条不构成断档（旧实现按完成时刻关窗误判 ~0.35s）。"""
+    def test_softcast_interval_below_threshold(self):
+        """软读条链（吟唱 1.5s，如召唤毁荡）间隔 ~2.5s 无断档。"""
         rows = json.loads((REPO_SKILLS / "100" / "skills.json").read_text(encoding="utf-8"))
         rows = rows.get("skills", rows)
         ruin = next(r for r in rows if int(r["action_id"]) == 163)  # 召唤毁荡
@@ -288,17 +299,7 @@ class TestAbcAlignment(unittest.TestCase):
         log = [(0, self.INSTANT_A), (3000, 163),
                (5500, 163), (8000, 163), (10500, 163)]
         result = analysis.gcd_analysis(log, make_window(), 120_000, LEVEL)
-        # 链中 0 断档，仅末尾空转 1 个断档（起点 = 最后 cast 10500 + 500 滑读条）
-        self.assertEqual(len(result["gaps"]), 1)
-        self.assertEqual(result["gaps"][0]["start_rel_ms"], 11_000)
-
-    def test_trailing_unclosed_window(self):
-        """末尾未闭合窗：最后 GCD 后空转到窗口末应报断档。"""
-        log = [(t, self.INSTANT_A) for t in range(0, 90_001, 2500)]
-        result = analysis.gcd_analysis(log, make_window(), 120_000, LEVEL)
-        seg = result["gaps"][-1]
-        self.assertEqual(seg["start_rel_ms"], 90_000)
-        self.assertEqual(seg["dur_ms"], 120_000 - 90_000 - 2500)
+        self.assertEqual(result["gaps"], [])
 
 
 class TestRangeCutoff(unittest.TestCase):
