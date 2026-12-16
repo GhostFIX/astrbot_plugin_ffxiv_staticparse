@@ -154,6 +154,9 @@ function teamMinMax(data) {
 }
 
 function render(el, project, me) {
+  // 选中技能等局部变化也会走整页重建：先记住施法列表滚动位置，渲染后恢复。
+  const scroller = el.querySelector(".dps-abilities");
+  const scrollTop = scroller ? scroller.scrollTop : 0;
   const data = state.data;
   const phases = data.phases || [];
   const duty = data.duty_level ? `Lv.${data.duty_level}` : "等级未设置";
@@ -187,6 +190,12 @@ function render(el, project, me) {
       ? `中位 · 最低 ${fmtPct(state.gcd.lowest.util_pct)}（${esc(state.gcd.lowest.label)}）`
       : "中位")
     : `${esc(phaseText)} · ${player ? esc(nameWithServer(player.name, player.server)) : ""} · 按每把次数中位降序`;
+  const hiddenTotal = Object.values(data.hidden_unknown || {})
+    .reduce((sum, n) => sum + Number(n), 0);
+  const hiddenNote = hiddenTotal
+    ? `<span class="muted sm" title="技能库无法识别、已排除出列表的施法（原始数据仍在）：${
+        esc(Object.entries(data.hidden_unknown)
+          .map(([k, v]) => `#${k} ×${v}`).join("、"))}">已隐藏未识别 ${fmtNum(hiddenTotal, 0)} 次</span>` : "";
 
   el.innerHTML = `<div class="dps-page">
     <div class="dps-head">
@@ -266,7 +275,7 @@ function render(el, project, me) {
         <div class="muted sm">${esc(data.encounter_display || "")} · ${esc(duty)} · ${player ? esc(nameWithServer(player.name, player.server)) : "未选择角色"}</div></section>
     </div>
     <section class="card dps-ability-card">
-      <div class="panel-head"><h3>技能施法</h3>${gcdBadge}<span class="muted sm">${gcdSub}</span></div>
+      <div class="panel-head"><h3>技能施法</h3>${gcdBadge}<span class="muted sm">${gcdSub}</span>${hiddenNote}</div>
       <div class="dps-ability-split">
         <div class="dps-abilities">${abilitiesHTML(data)}</div>
         <div class="dps-cast-trend">
@@ -288,6 +297,8 @@ function render(el, project, me) {
   drawTrend(el.querySelector(".dps-trend"), data);
   drawCastChart(el, data);
   bindSkillTips(el);
+  const scroller2 = el.querySelector(".dps-abilities");
+  if (scroller2 && scrollTop) scroller2.scrollTop = scrollTop;
 }
 
 function barsHTML(data) {
@@ -747,18 +758,21 @@ function gapsSectionHTML(phaseText) {
   const alertLine = alerts.length ? `<div class="dps-gaps-alerts">${alerts.map((a) => {
     const from = Number(a.bucket) * 15;
     const to = from + 15;
+    const absText = a.abs_label ? `（副本 ${esc(a.abs_label)} 起）` : "";
     return `<div class="dps-gaps-alert"><span class="badge warn">提醒</span>
-      <span><b>${esc(a.name)}（${esc(a.position || "?")}）</b> 在 ${esc(phaseText)}开始后 ${from}~${to} 秒`
+      <span><b>${esc(a.name)}（${esc(a.position || "?")}）</b> 在 ${esc(phaseText)}开始后 ${from}~${to} 秒${absText}`
       + ` 有 ${a.own}/${a.attended} 把断档，同段队友中位 ${a.mates_median} 把——疑似个人循环或该机制处理</span></div>`;
   }).join("")}</div>` : "";
-  const grid = [`<div class="dps-gaps-grid" style="grid-template-columns: 76px repeat(${players.length}, minmax(0,1fr))">`,
-    `<span class="dps-gaps-corner muted sm">${esc(phaseText)}开始后</span>`];
+  const grid = [`<div class="dps-gaps-grid" style="grid-template-columns: 86px repeat(${players.length}, minmax(0,1fr))">`,
+    `<span class="dps-gaps-corner muted sm">${esc(phaseText)}内 / 副本</span>`];
   players.forEach((p) => {
     grid.push(`<span class="dps-gaps-head"><b>${esc(p.position || "?")}</b><small>${esc(p.name)}</small></span>`);
   });
   gaps.rows.forEach((row) => {
     const mech = row.is_mechanism ? " mech" : "";
-    grid.push(`<span class="dps-gaps-label${mech}">${esc(row.label)}`
+    const absLine = row.abs_label
+      ? `<small class="dps-gaps-abs" title="副本绝对时间（进本起算），对照外部 boss 时间轴">${esc(row.abs_label)}</small>` : "";
+    grid.push(`<span class="dps-gaps-label${mech}">${esc(row.label)}${absLine}`
       + `${row.is_mechanism ? '<i class="dps-gaps-mech" title="机制行：全团集体断档，仅参考不提醒">◆</i>' : ""}</span>`);
     players.forEach((p) => {
       const count = Number(row.counts ? row.counts[p.identity_key] : 0) || 0;
@@ -792,7 +806,10 @@ function panelSkillMeta(aid) {
       kind: cat === 2 || cat === 3 ? "gcd" : cat === 4 ? "ogcd" : null,
     };
   }
-  const item = state.itemMap ? state.itemMap.get(Number(aid)) : null;
+  // 事件流里道具 guid = item_id + 1000000（与后端 potion_info 同口径），两种都试。
+  const item = state.itemMap
+    ? (state.itemMap.get(Number(aid)) || state.itemMap.get(Number(aid) - 1000000))
+    : null;
   if (item) return { name: item.name, icon_id: item.icon_id || 0, kind: "ogcd" };
   return { name: `#${aid}`, icon_id: 0, kind: null };
 }
@@ -1064,9 +1081,14 @@ function bindSkillTips(el) {
           const meta = state.itemMap ? state.itemMap.get(Number(item.item_id)) : null;
           return `${esc(meta ? meta.name : `#${item.item_id}`)} × ${fmtNum(item.casts)}`;
         }).join("<br>");
-        const perPull = (state.data.cast_series || [])
-          .filter((row) => row && row.potions != null)
-          .map((row) => `${esc(fmtDate(row.date))}：${fmtNum(row.potions)} 瓶`).join("<br>");
+        // 逐把明细只保留最近 10 把：全部平铺会让悬浮窗超出屏幕。
+        const pullRows = (state.data.cast_series || [])
+          .filter((row) => row && row.potions != null);
+        const shown = pullRows.slice(-10);
+        const perPull = shown
+          .map((row) => `${esc(fmtDate(row.date))}：${fmtNum(row.potions)} 瓶`).join("<br>")
+          + (pullRows.length > shown.length
+            ? `<br><span class="muted">… 仅显示最近 ${shown.length} 把，共 ${pullRows.length} 把</span>` : "");
         tip.innerHTML = `<div class="dps-skill-tip-head"><div><b>爆发药</b>
             <span>道具不计入技能循环占比</span></div></div>
           <div class="dps-skill-tip-meta">中位 ${fmtNum(p.median, 1)} 瓶/把 · 共 ${fmtNum(p.total)} 瓶（${p.pulls} 把）</div>

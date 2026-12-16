@@ -378,6 +378,14 @@ def gaps_heatmap(pulls: list[PullCasts]) -> dict | None:
     all_buckets = sorted({idx for v in active_ids.values() for idx in v["buckets"]})
     if not all_buckets:
         return None
+    # 阶段起点（战斗相对）：同阶段各把窗口起点一致，取中位数兜底异常把。
+    phase_starts = sorted(int(p.window.start_ms) for p in pulls if p.window is not None)
+    phase_start_ms = statistics.median(phase_starts) if phase_starts else 0
+
+    def _abs_label(idx: int) -> str:
+        total = int(phase_start_ms + idx * BUCKET_MS) // 1000
+        return f"{total // 60}:{total % 60:02d}"
+
     rows = []
     for idx in all_buckets:
         counts = {k: len(v["buckets"].get(idx, set())) for k, v in active_ids.items()}
@@ -387,6 +395,7 @@ def gaps_heatmap(pulls: list[PullCasts]) -> dict | None:
         rows.append({
             "bucket": idx,
             "label": f"+{idx * (BUCKET_MS // 1000) // 60}:{idx * (BUCKET_MS // 1000) % 60:02d}",
+            "abs_label": _abs_label(idx),
             "counts": counts,
             "is_mechanism": is_mechanism,
         })
@@ -406,6 +415,7 @@ def gaps_heatmap(pulls: list[PullCasts]) -> dict | None:
                 alerts.append({
                     "identity_key": key, "name": v["name"], "position": v["position"],
                     "bucket": idx, "label": rows[[r["bucket"] for r in rows].index(idx)]["label"],
+                    "abs_label": _abs_label(idx),
                     "own": own, "attended": v["attended"],
                     "mates_median": statistics.median(mates),
                 })
@@ -592,7 +602,7 @@ def skill_map_for(ids, level: int) -> dict:
     out: dict[int, dict] = {}
     for aid in dict.fromkeys(int(a) for a in ids):
         row = skilldb.skill_info(aid, level) or {}
-        item = skilldb.potion_items().get(aid) or {}
+        item = skilldb.potion_info(aid) or {}
         out[aid] = {
             "name": str(row.get("name") or item.get("name") or f"#{aid}"),
             "kind": skilldb.gcd_category(aid, level),

@@ -174,6 +174,37 @@ class TestPotionGrouping(unittest.TestCase):
         self.assertEqual(summary["truncated"], 1)
 
 
+class TestPotionGuidOffsets(unittest.TestCase):
+    """道具 cast guid 三口径：国服 +34559509 / 国际服 +1000000 / 原始 item_id。
+
+    国服偏移为 2026-12 实证（见 commit 59a4061 与 skilldb.CN_ITEM_GUID_OFFSET
+    注释）；三个口径都必须能命中，垃圾编号必须被拒。
+    """
+
+    def test_cn_offset(self):
+        from ffxivsp.services import skilldb
+        info = skilldb.potion_info(POTION + skilldb.CN_ITEM_GUID_OFFSET)
+        self.assertIsNotNone(info)
+        self.assertEqual(int(info["item_id"]), POTION)
+        self.assertTrue(skilldb.is_potion(POTION + skilldb.CN_ITEM_GUID_OFFSET))
+
+    def test_intl_offset(self):
+        from ffxivsp.services import skilldb
+        info = skilldb.potion_info(POTION + skilldb.ITEM_GUID_OFFSET)
+        self.assertIsNotNone(info)
+        self.assertEqual(int(info["item_id"]), POTION)
+
+    def test_raw_id(self):
+        from ffxivsp.services import skilldb
+        info = skilldb.potion_info(POTION)
+        self.assertIsNotNone(info)
+
+    def test_garbage_rejected(self):
+        from ffxivsp.services import skilldb
+        self.assertIsNone(skilldb.potion_info(123_456_789))
+        self.assertFalse(skilldb.is_potion(123_456_789))
+
+
 class TestSkillOverview(unittest.TestCase):
     def test_median_max_min(self):
         pulls = []

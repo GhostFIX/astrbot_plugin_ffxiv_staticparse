@@ -106,10 +106,13 @@ _CAST_EVENTS_MAX_PAGES = 100
 
 
 def fetch_cast_events(client: "FflogsClient", code: str, start: float, end: float,
-                      filter_expression: str = 'type="cast"') -> list[dict]:
+                      filter_expression: str = 'type="cast"',
+                      census: dict | None = None) -> list[dict]:
     """拉取 [start, end]（报告绝对时间，毫秒）内的 cast 事件流，自动分页。
 
     返回原始事件字典列表（timestamp / sourceID / abilityGameID 等）。
+    ``census`` 可选：传入 dict 时会在其中累计原始批次的普查统计
+    （type 分布 / abilityGameID 缺失数 / ≥1e6 大编号直方图），用于诊断。
     """
     events: list[dict] = []
     cursor = float(start)
@@ -121,6 +124,8 @@ def fetch_cast_events(client: "FflogsClient", code: str, start: float, end: floa
         report = ((data.get("reportData") or {}).get("report")) or {}
         page = report.get("events") or {}
         batch = page.get("data") or []
+        if census is not None:
+            _tally_cast_census(batch, census)
         # data 是 JSON 标量整段返回：本地再做一层 type=="cast" 过滤，
         # 不依赖 filterExpression 的服务端行为。
         events.extend(item for item in batch
@@ -130,6 +135,33 @@ def fetch_cast_events(client: "FflogsClient", code: str, start: float, end: floa
             break
         cursor = float(nxt)
     return events
+
+
+def _tally_cast_census(batch: list, census: dict) -> None:
+    """对原始事件批次做诊断统计（在 type 过滤之前，回答"数据到底在不在"）。"""
+    types = census.setdefault("types", {})
+    big = census.setdefault("ge1e6", {})
+    census["total"] = int(census.get("total") or 0) + len(batch)
+    for item in batch:
+        if not isinstance(item, dict):
+            census["non_dict"] = int(census.get("non_dict") or 0) + 1
+            continue
+        etype = str(item.get("type") or "?")
+        types[etype] = types.get(etype, 0) + 1
+        guid = item.get("abilityGameID")
+        if not guid:
+            # 事件里没有顶层 abilityGameID：记录 ability.guid 样本
+            alt = (item.get("ability") or {}).get("guid")
+            missing = census.setdefault("missing_guid", {})
+            key = str(alt) if alt else "none"
+            missing[key] = missing.get(key, 0) + 1
+            continue
+        try:
+            guid = int(guid)
+        except (TypeError, ValueError):
+            continue
+        if guid >= 1_000_000:
+            big[str(guid)] = big.get(str(guid), 0) + 1
 
 
 class FflogsClient:

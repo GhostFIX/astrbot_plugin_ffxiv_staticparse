@@ -28,6 +28,7 @@ from ..models import (
     Character, Fight, FightParticipant, FightPhaseDps, Project, Report,
     RosterAssignment, now_ms,
 )
+from . import skilldb
 from .jobs import canonical_job
 from .phase import fight_phase_entries, phase_layout
 
@@ -113,13 +114,13 @@ def is_consumable_cast(name: str) -> bool:
 def is_auto_attack(name: str, action_id=None) -> bool:
     """FFLogs 的 Attack / 攻击 不是可靠的自动攻击次数，不进入施法统计。"""
     text = str(name or "").strip().lower()
-    return str(action_id) == "7" or text in {"attack", "攻击", "普通攻击"}
+    return str(action_id) == "7" or text in {"attack", "攻击", "射击", "普通攻击"}
 
 
 def normalize_cast_name(name: str, action_id=None) -> str:
     """FFLogs 的 Attack / 攻击 统一显示为普通攻击（仅用于兼容旧缓存）。"""
     text = str(name or "")
-    if str(action_id) == "7" or text.lower() in {"attack", "攻击"}:
+    if str(action_id) == "7" or text.lower() in {"attack", "攻击", "射击"}:
         return "普通攻击"
     return text
 
@@ -302,7 +303,10 @@ def _parse_cast_events(events: list[dict], actor_ids: set[int], fight: Fight,
         try:
             ts = int(event.get("timestamp") or 0)
             source = int(event.get("sourceID") or 0)
-            ability = int(event.get("abilityGameID") or 0)
+            # 道具 cast（如爆发药）在部分日志里顶层 abilityGameID 缺失，
+            # 实际 guid 在 ability.guid 上（xivanalysis 读的就是这个字段）。
+            ability = int(event.get("abilityGameID")
+                          or (event.get("ability") or {}).get("guid") or 0)
         except (TypeError, ValueError):
             continue
         if ability <= 0 or source not in actor_ids:
@@ -344,7 +348,18 @@ def fetch_phase_events(db: Session, client, fight: Fight, window: PhaseWindow) -
     prefetch = P1_PREFETCH_MS if int(window.phase) == 1 else 0
     start = base + int(window.start_ms) - prefetch
     end = base + int(window.end_ms)
-    events = fetch_cast_events(client, report.code, start, end)
+    census: dict = {}
+    events = fetch_cast_events(client, report.code, start, end, census=census)
+    types = census.get("types") or {}
+    big = census.get("ge1e6") or {}
+    missing = census.get("missing_guid") or {}
+    logger.info(
+        "施法事件普查 fight=%s P%s：原始 %s 条，type=%s，缺 abilityGameID=%s，"
+        "≥1e6 编号=%s",
+        fight.fight_id, window.phase, census.get("total"), types,
+        dict(sorted(missing.items(), key=lambda kv: -kv[1])[:10]) or 0,
+        dict(sorted(big.items(), key=lambda kv: -kv[1])[:10]) or 0,
+    )
     actor_ids = {int(actor) for (_, actor) in _participants(db, [fight])}
     project = db.get(Project, int(fight.project_id))
     level = None
@@ -969,6 +984,7 @@ def aggregate(project_id: int, phase: int, metric: str = "ndps",
     abilities: list[dict] = []
     cast_series: list[dict] = []
     potion_items: dict[int, int] = {}
+    hidden_unknown: dict[int, int] = {}
     if selected_key:
         counts: dict[str, list[int]] = {}
         shares: dict[str, list[float]] = {}
@@ -989,12 +1005,19 @@ def aggregate(project_id: int, phase: int, metric: str = "ndps",
             raw_items = casts.get(str(entry["actor_id"])) or []
             potions = 0
             for item in raw_items:
-                if item.get("consumable") or is_consumable_cast(item.get("name") or ""):
+                # is_potion 按 id 现算（guid=item_id+1e6）：旧缓存里 consumable
+                # 标记是错的，不能只看标记。
+                if (item.get("consumable") or is_consumable_cast(item.get("name") or "")
+                        or skilldb.is_potion(item.get("id"))):
                     potions += max(0, int(item.get("casts") or 0))
                     item_id = item.get("id")
                     if item_id is not None:
                         try:
-                            potion_items[int(item_id)] = potion_items.get(int(item_id), 0) \
+                            # 统一归一为原始 item_id（缓存里可能是 guid=item_id+1e6），
+                            # 前端拿它查 items.json 与拼爆发药图标。
+                            info = skilldb.potion_info(item_id)
+                            key = int(info["item_id"]) if info else int(item_id)
+                            potion_items[key] = potion_items.get(key, 0) \
                                 + max(0, int(item.get("casts") or 0))
                         except (TypeError, ValueError):
                             pass
@@ -1002,8 +1025,25 @@ def aggregate(project_id: int, phase: int, metric: str = "ndps",
                 item for item in raw_items
                 if not item.get("consumable")
                 and not is_consumable_cast(item.get("name") or "")
+                and not skilldb.is_potion(item.get("id"))
                 and not is_auto_attack(item.get("name") or "", item.get("id"))
+                # 解析不到且非道具的 id（小众技能 / 新版本动作）：不进施法列表，
+                # 避免 #<id> 噪音；保留在 __log，不丢原始数据。
+                and (item.get("id") is None
+                     or skilldb.skill_info(item.get("id")) is not None)
             ]
+            for item in raw_items:
+                if (item.get("id") is not None
+                        and skilldb.skill_info(item.get("id")) is None
+                        and not skilldb.is_potion(item.get("id"))
+                        and not item.get("consumable")
+                        and not is_consumable_cast(item.get("name") or "")):
+                    try:
+                        aid = int(item["id"])
+                    except (TypeError, ValueError):
+                        continue
+                    hidden_unknown[aid] = hidden_unknown.get(aid, 0) \
+                        + max(0, int(item.get("casts") or 0))
             total = sum(max(0, int(item.get("casts") or 0)) for item in items)
             series_values: dict[str, int] = {}
             for item in items:
@@ -1072,6 +1112,8 @@ def aggregate(project_id: int, phase: int, metric: str = "ndps",
             if not row.casts_json or f'"__v":{CASTS_VERSION}' not in row.casts_json),
         "abilities": abilities,
         "cast_series": cast_series,
+        # 已隐藏的小众/未识别技能（id -> 总次数），前端在施法卡片脚标注。
+        "hidden_unknown": {str(k): v for k, v in sorted(hidden_unknown.items())},
         "potions": potions_out,
         # 有角色但落不到任何身份的战斗（当天不在队 / 职业不一致），不计入对比。
         "unregistered": [

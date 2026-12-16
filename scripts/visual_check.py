@@ -144,8 +144,13 @@ _ITEMS = json.loads((REPO_SKILLS / "items.json").read_text(encoding="utf-8"))
 _ITEMS = _ITEMS.get("items", _ITEMS)
 POTION_MAIN = {"id": 44157, "name": "刚力之宝药"}   # 100 级力量爆发药
 POTION_SUB = {"id": 45999, "name": "3级意力之宝药"}
+# FFLogs cast 事件里道具 guid = item_id + 1000000（xivanalysis ITEM_ID_OFFSET），
+# 夹具按真实口径造数，才能覆盖后端的偏移换算逻辑。
+ITEM_GUID_OFFSET = 1_000_000
 _NAME_BY_ID = {int(r["action_id"]): str(r["name"]) for r in _SKILL_ROWS}
 _NAME_BY_ID.update({int(i["item_id"]): str(i["name"]) for i in _ITEMS})
+_NAME_BY_ID.update({int(i["item_id"]) + ITEM_GUID_OFFSET: str(i["name"])
+                    for i in _ITEMS})
 _GCD_ROWS: dict[str, list] = {}
 _OGCD_ROWS: dict[str, list] = {}
 for _r in _SKILL_ROWS:
@@ -163,8 +168,9 @@ GAP_PULLS = (1, 2, 3, 5)         # 这几把 D2 在 P3 断档 → 触发断档�
 MECH_PULLS = (1, 2, 3)           # 这几把全团 P4 集体断档 → 机制行
 
 
-def _potion_id_for(index: int, ext_id: int) -> int:
-    return POTION_SUB["id"] if (index == 0 and ext_id % 2 == 1) else POTION_MAIN["id"]
+def _potion_guid_for(index: int, ext_id: int) -> int:
+    raw = POTION_SUB["id"] if (index == 0 and ext_id % 2 == 1) else POTION_MAIN["id"]
+    return raw + ITEM_GUID_OFFSET
 
 
 def _gen_log(index: int, job: str, ext_id: int, is_kill: bool,
@@ -174,7 +180,7 @@ def _gen_log(index: int, job: str, ext_id: int, is_kill: bool,
     # 每职业只取前几个技能循环，次数集中（真实循环的近似），避免摊到全技能表。
     gcd_rows = (_GCD_ROWS.get(job) or [])[:3]
     ogcd_rows = (_OGCD_ROWS.get(job) or [])[:4]
-    potion_id = _potion_id_for(index, ext_id)
+    potion_id = _potion_guid_for(index, ext_id)
     gi = 0
     for phase, w_start, w_end in windows:
         t = w_start + 3000
@@ -204,6 +210,9 @@ def _gen_log(index: int, job: str, ext_id: int, is_kill: bool,
         # MT 击杀把 P4 再喝一瓶（第二药窗组）
         if index == 0 and is_kill and phase == 4:
             events.append((w_start + 10000, potion_id))
+        # 未知 id（小众技能/新道具）：每把一次，验证聚合隐藏逻辑
+        if index == 0 and phase == 2:
+            events.append((w_start + 5000, 34559029))
     events.sort(key=lambda e: e[0])
     return events
 
@@ -230,7 +239,7 @@ def fixture_casts(ext_id: int, actor_base: int, is_kill: bool,
                 counts[aid] += 1
             rows = [{"id": aid, "name": _NAME_BY_ID.get(aid, f"#{aid}"),
                      "casts": n,
-                     "consumable": aid in (POTION_MAIN["id"], POTION_SUB["id"])}
+                     "consumable": aid in (POTION_MAIN["id"] + ITEM_GUID_OFFSET, POTION_SUB["id"] + ITEM_GUID_OFFSET)}
                     for aid, n in counts.items()]
             casts[akey] = sorted(rows, key=lambda item: (-int(item["casts"]), str(item["name"])))
         casts["__log"] = {akey: [e for e in events if log_start <= e[0] < w_end]

@@ -3,7 +3,8 @@
 数据包由 tools/skilldb 生成（data/skills/），施法分析引擎用它做：
 - GCD 判定（action_category 2=魔法 / 3=战技 为 GCD，4=能力 为 oGCD）
 - 技能名 / 威力（基准威力口径，不含暴击直击修正）/ 复唱时间
-- 爆发药道具识别（items.json，FFLogs cast 的 guid = 物品 ID）
+- 爆发药道具识别（items.json；FFLogs cast 里道具 guid 按国服 +34559509 /
+  国际服 +1000000 / 原始 id 三种口径依次换算，见 potion_info）
 
 按副本等级选对应档位（70/80/90/100）；查不到的 id 不伪造，返回 None，
 由调用方回退（名字 ``#<id>``，不参与 GCD 统计）。
@@ -38,6 +39,12 @@ SKILLS_DIR = _skills_dir()
 LEVELS = (70, 80, 90, 100)
 GCD_CATEGORIES = {2, 3}  # 2=魔法 3=战技
 OGCD_CATEGORY = 4  # 能力
+# FFLogs 事件流里道具 cast 的 guid 偏移：
+# - 国际服 = 物品 ID + 1000000（xivanalysis ITEM_ID_OFFSET）；
+# - 国服 cn.fflogs.com = 物品 ID + 34559509（2026-12 实证：同 K 值下 guid 与
+#   道具 id 一一对应，且饮用者职业与药剂属性完全自洽）。查询时三种口径都试。
+ITEM_GUID_OFFSET = 1_000_000
+CN_ITEM_GUID_OFFSET = 34_559_509
 
 _lock = threading.Lock()
 
@@ -45,6 +52,31 @@ _lock = threading.Lock()
 @lru_cache(maxsize=None)
 def _skills_pack(level: int) -> dict[int, dict]:
     path = SKILLS_DIR / str(level) / "skills.json"
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+    rows = data.get("skills") if isinstance(data, dict) else data
+    out: dict[int, dict] = {}
+    for row in rows or []:
+        try:
+            out[int(row.get("action_id"))] = row
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+@lru_cache(maxsize=1)
+def _system_table() -> dict[int, dict]:
+    """通用动作补充表（data/skills/system.json）。
+
+    收录玩家 cast 事件里可能出现、但不属于职业技能的动作：自动攻击全家
+    （按 ActionCategory=1 整类收录，未来版本新增普攻行自动覆盖）、系统
+    动作（冲刺等）与普攻变种。由 tools/skilldb/import_system.py 生成。
+    """
+    path = SKILLS_DIR / "system.json"
     if not path.exists():
         return {}
     try:
@@ -94,7 +126,10 @@ def pick_level(duty_level: int | None) -> int:
 
 
 def skill_info(action_id: int, level: int | None = None) -> dict | None:
-    """查技能元数据；level 为 None 时按 100→90→80→70 顺序回退。"""
+    """查技能元数据；level 为 None 时按 100→90→80→70 顺序回退。
+
+    四档技能包都没有时回退通用动作表（自动攻击/冲刺等 system.json 行）。
+    """
     try:
         action_id = int(action_id)
     except (TypeError, ValueError):
@@ -105,14 +140,14 @@ def skill_info(action_id: int, level: int | None = None) -> dict | None:
         row = _skills_pack(pack_level).get(action_id)
         if row is not None:
             return row
-    return None
+    return _system_table().get(action_id)
 
 
 def skill_name(action_id: int, level: int | None = None) -> str:
     row = skill_info(action_id, level)
     if row is not None and row.get("name"):
         return str(row["name"])
-    item = potion_items().get(int(action_id))
+    item = potion_info(action_id)
     if item is not None and item.get("name"):
         return str(item["name"])
     try:
@@ -121,11 +156,29 @@ def skill_name(action_id: int, level: int | None = None) -> str:
         return "#?"
 
 
-def is_potion(action_id) -> bool:
+def potion_info(action_id) -> dict | None:
+    """按 cast 事件 guid 查爆发药道具条目。
+
+    guid 口径三选一（命中即止）：国服偏移（item_id + 34559509）、
+    国际服偏移（item_id + 1000000，xivanalysis 同口径）、原始 item_id
+    （历史缓存 / 旧夹具）。
+    """
     try:
-        return int(action_id) in potion_items()
+        guid = int(action_id)
     except (TypeError, ValueError):
-        return False
+        return None
+    items = potion_items()
+    for candidate in (guid - CN_ITEM_GUID_OFFSET,
+                        guid - ITEM_GUID_OFFSET,
+                        guid):
+        item = items.get(candidate)
+        if item is not None:
+            return item
+    return None
+
+
+def is_potion(action_id) -> bool:
+    return potion_info(action_id) is not None
 
 
 def gcd_category(action_id, level: int | None = None) -> str | None:
