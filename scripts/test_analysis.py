@@ -174,6 +174,31 @@ class TestPotionGrouping(unittest.TestCase):
         self.assertEqual(summary["truncated"], 1)
 
 
+class TestRangeCutoff(unittest.TestCase):
+    """时间范围过滤：与进度命令同口径（以最后一场战斗为基准往前推）。"""
+
+    def _fights(self, days_spread: int) -> list:
+        base = 1_700_000_000_000
+        return [SimpleNamespace(start_at=base + d * analysis.DAY_MS)
+                for d in range(days_spread)]
+
+    def test_cutoff_relative_to_latest(self):
+        fights = self._fights(40)  # 0..39 天
+        cutoff = analysis.range_cutoff_ms(fights, "30d")
+        latest = fights[-1].start_at
+        self.assertEqual(cutoff, latest - 30 * analysis.DAY_MS)
+        kept = [f for f in fights if f.start_at >= cutoff]
+        # 闭区间 [最新-30d, 最新]：按天采样是 31 个点
+        self.assertEqual(len(kept), 31)
+
+    def test_unknown_or_all_returns_none(self):
+        fights = self._fights(5)
+        self.assertIsNone(analysis.range_cutoff_ms(fights, "all"))
+        self.assertIsNone(analysis.range_cutoff_ms(fights, ""))
+        self.assertIsNone(analysis.range_cutoff_ms(fights, "bogus"))
+        self.assertIsNone(analysis.range_cutoff_ms([], "week"))
+
+
 class TestPotionGuidOffsets(unittest.TestCase):
     """道具 cast guid 三口径：国服 +34559509 / 国际服 +1000000 / 原始 item_id。
 

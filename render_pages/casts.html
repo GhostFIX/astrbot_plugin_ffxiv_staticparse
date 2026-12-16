@@ -33,6 +33,17 @@
 .ov-table img { width:20px; height:20px; border-radius:4px; vertical-align:-5px; margin-right:6px; }
 .low-ring { fill:none; stroke:#d95f5f; stroke-width:1.6; }
 .gap-note { font-size:10.5px; fill:#b0543f; }
+.gap-detail { margin:2px 0 4px; border:1px solid #eceef1; border-radius:8px;
+  background:#fff; padding:8px 12px 6px; }
+.gap-detail-title { font-size:11px; color:#8a91a3; margin-bottom:4px; }
+.gap-line { display:flex; flex-wrap:wrap; column-gap:14px; row-gap:2px;
+  font-size:12px; color:#374151; padding:4px 0; border-top:1px dashed #f0f2f5; }
+.gap-line:first-of-type { border-top:none; }
+.gap-line.ok { color:#10a37f; }
+.gl-tag { display:inline-block; flex:none; align-self:flex-start; margin-top:1px;
+  font-size:10.5px; padding:1px 7px; border-radius:4px;
+  background:#fdf3e7; color:#c26a1d; border:1px solid #f0d9bd; }
+.gap-line.alert-row { align-items:flex-start; }
 </style>
 </head>
 <body>
@@ -175,10 +186,14 @@ function playerTitle(data, phaseLabel) {
   return `${data.project_name || "项目"}${phaseLabel ? " · " + phaseLabel : ""} · ${who}`;
 }
 
+// 时间范围码 → 中文标签（与进度命令同口径：全部/最近一周/最近两周/30天）。
+const RANGE_LABELS = { all: "全部", week: "最近一周", "2weeks": "最近两周", "30d": "30天" };
+function rangeLabel(code) { return RANGE_LABELS[code] || "全部"; }
+
 // ---------------- 各模式渲染 ----------------
 
-async function renderOverview(projectId, phase, identity) {
-  const data = await fetchJSON(`/projects/${projectId}/dps?phase=${phase}&identity=${encodeURIComponent(identity)}`);
+async function renderOverview(projectId, phase, identity, range) {
+  const data = await fetchJSON(`/projects/${projectId}/dps?phase=${phase}&identity=${encodeURIComponent(identity)}&range=${range}`);
   const rows = (data.abilities || []).slice(0, 12);
   const series = data.cast_series || [];
   const iconByKey = {};
@@ -214,8 +229,9 @@ async function renderOverview(projectId, phase, identity) {
   done();
 }
 
-async function renderGcd(projectId, phase, identity) {
-  const data = await fetchJSON(`/projects/${projectId}/casts/gcd?phase=${phase}&identity=${encodeURIComponent(identity)}`);
+async function renderGcd(projectId, phase, identity, range) {
+  const data = await fetchJSON(
+    `/projects/${projectId}/casts/gcd?phase=${phase}&identity=${encodeURIComponent(identity)}&range=${range}`);
   const series = (data.series || []).map((s) => ({ ...s, value: s.util_pct }));
   const lowIdx = data.lowest
     ? series.findIndex((s) => s.fight_id === data.lowest.fight_id) : -1;
@@ -226,26 +242,49 @@ async function renderGcd(projectId, phase, identity) {
     ["断档把数", `${data.gap_pulls} / ${data.attended}`, `≥ ${(data.threshold_ms / 1000)} 秒断档`],
     ["场均损失", data.loss_per_pull_ms != null ? (data.loss_per_pull_ms / 1000).toFixed(1) + " s" : "—", "断档总时长 ÷ 把数"],
   ];
+  // 断档记录走前端同款「提醒行」，不在图上标注：对比同段队友后，只列出
+  // 「本人集中断档」的 15 秒桶（≥3 把且队友中位 ≤1）。按身份筛选（服务端已滤）。
+  const fmtS = (s) => `${Math.floor(s / 60)}:${String(Math.round(s) % 60).padStart(2, "0")}`;
+  let alertDetail;
+  if ((data.attended || 0) < 5) {
+    alertDetail = `<div class="gap-detail"><div class="gap-line">该范围共 ${data.attended} 把，不足 5 把，无法做断档对比（可加大时间范围）</div></div>`;
+  } else {
+    const gaps = await fetchJSON(
+      `/projects/${projectId}/casts/gaps?phase=${phase}&identity=${encodeURIComponent(identity)}&range=${range}`);
+    const gdata = gaps.data;
+    const rows = (gdata && gdata.alerts) || [];
+    alertDetail = rows.length
+      ? `<div class="gap-detail">
+          <div class="gap-detail-title">断档提醒 · 对比同段队友（${rangeLabel(range)} · 近 ${gdata.pulls} 把 · 15 秒一桶）</div>
+          ${rows.slice(0, 8).map((a) => {
+            const b0 = a.bucket * 15, b1 = b0 + 15;
+            return `<div class="gap-line alert-row"><span class="gl-tag">提醒</span><span>在 P${phase}开始后 ${fmtS(b0)}~${fmtS(b1)}（副本 ${escapeHtml(a.abs_label)} 起）有 <b>${a.own}/${a.attended}</b> 把断档，同段队友中位 ${a.mates_median} 把——疑似个人循环或该机制处理</span></div>`;
+          }).join("")}
+          ${rows.length > 8 ? `<div class="gap-line ok">…… 另有 ${rows.length - 8} 条，面板「断档对比」可看全部</div>` : ""}
+        </div>`
+      : (data.gap_pulls > 0
+        ? `<div class="gap-detail"><div class="gap-line ok">该范围无「本人集中断档」提醒（出现的断档均为全团集体行为或未达集中阈值）</div></div>`
+        : `<div class="gap-detail"><div class="gap-line ok">该范围 ${data.attended} 把均未出现 ≥ ${(data.threshold_ms / 1000)} 秒断档 🎉</div></div>`);
+  }
   document.getElementById("app").innerHTML = `
     <div class="card">
-      <h2>${escapeHtml(playerTitle(data, "P" + phase))}</h2>
+      <h2>${escapeHtml(playerTitle(data, "P" + phase))} · ${rangeLabel(range)}</h2>
       ${statCards(cards)}
       <div class="chart-title">GCD 利用率 · 每把（%）</div>
       ${scatterSVG(series, {
         lowIndex: lowIdx >= 0 ? lowIdx : null,
         fmtTick: (v) => v.toFixed(0),
         fmtPoint: (v) => v.toFixed(1) + "%",
-        noteFor: (s) => (s.gaps && s.gaps.length)
-          ? `断档 ${s.gaps.length} 处 · 共 ${Math.round(s.gaps.reduce((a, g) => a + g.dur_ms, 0) / 1000)}s` : "",
       })}
-      <div class="chart-meta">FF14固定队施法 · 断档阈值 ${(data.threshold_ms / 1000)} 秒 · 红圈 = 最低那把 · 悬停散点看断档明细</div>
+      ${alertDetail}
+      <div class="chart-meta">FF14固定队GCD · 断档阈值 ${(data.threshold_ms / 1000)} 秒 · 红圈 = 最低那把 · 时间范围 ${rangeLabel(range)}（以最后一场战斗为基准）</div>
     </div>`;
   done();
 }
 
-async function renderSkill(projectId, phase, identity, actionId) {
+async function renderSkill(projectId, phase, identity, actionId, range) {
   const data = await fetchJSON(
-    `/projects/${projectId}/casts/skill?phase=${phase}&identity=${encodeURIComponent(identity)}&action_id=${actionId}`);
+    `/projects/${projectId}/casts/skill?phase=${phase}&identity=${encodeURIComponent(identity)}&action_id=${actionId}&range=${range}`);
   const info = data.info || {};
   const kindText = info.kind === "gcd" ? "GCD" : info.kind === "ogcd" ? "能力技" : "";
   const typeLine = [info.class_job, info.learned_level ? info.learned_level + " 级习得" : "",
@@ -276,13 +315,13 @@ async function renderSkill(projectId, phase, identity, actionId) {
         fmtPoint: (v) => v + " 次",
         noteFor: (s, i) => (i === maxIdx ? "最高" : i === minIdx ? "最低" : ""),
       })}
-      <div class="chart-meta">FF14固定队施法 · 绿点 = 击杀 · 橙点 = 未过本</div>
+      <div class="chart-meta">FF14固定队施法 · 绿点 = 击杀 · 橙点 = 未过本 · 时间范围 ${rangeLabel(range)}</div>
     </div>`;
   done();
 }
 
-async function renderPotion(projectId, identity) {
-  const data = await fetchJSON(`/projects/${projectId}/potions?identity=${encodeURIComponent(identity)}`);
+async function renderPotion(projectId, identity, range) {
+  const data = await fetchJSON(`/projects/${projectId}/potions?identity=${encodeURIComponent(identity)}&range=${range}`);
   const item = (data.identities || [])[0];
   if (!item || (!item.groups.length && !item.ungrouped.length)) {
     document.getElementById("app").innerHTML = `
@@ -350,7 +389,7 @@ async function renderPotion(projectId, identity) {
       <div class="conclusion">${escapeHtml(conclusion)}</div>
       <div class="chart-title">药内 GCD 数 · 每把（散点 + 7 把移动中位）</div>
       ${scatterSVG(series, { fmtPoint: (v) => v + " 个" })}
-      <div class="chart-meta">FF14固定队施法 · 窗口 = 喝药起 ${(data.window_ms / 1000)} 秒 · 跨组对比请用面板「爆发药（战斗级）」区块</div>
+      <div class="chart-meta">FF14固定队药轴 · 窗口 = 喝药起 ${(data.window_ms / 1000)} 秒 · 时间范围 ${rangeLabel(range)} · 跨组对比请用面板「爆发药（战斗级）」区块</div>
     </div>`;
   done();
 }
@@ -362,15 +401,16 @@ async function main() {
   const phase = q.get("phase") || "";
   const identity = q.get("identity") || "";
   const mode = q.get("mode") || "";
-  if (mode === "potion") return renderPotion(projectId, identity);
+  const range = q.get("range") || "all";
+  if (mode === "potion") return renderPotion(projectId, identity, range);
   if (!phase || !identity) throw new Error("缺少 phase / identity 参数");
   if (mode === "skill") {
     const actionId = q.get("action_id") || "";
     if (!actionId) throw new Error("skill 模式缺少 action_id");
-    return renderSkill(projectId, phase, identity, actionId);
+    return renderSkill(projectId, phase, identity, actionId, range);
   }
-  if (mode === "gcd") return renderGcd(projectId, phase, identity);
-  return renderOverview(projectId, phase, identity);
+  if (mode === "gcd") return renderGcd(projectId, phase, identity, range);
+  return renderOverview(projectId, phase, identity, range);
 }
 
 main().catch((err) => fail(err && err.message));

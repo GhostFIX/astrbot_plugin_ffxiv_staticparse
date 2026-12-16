@@ -87,8 +87,29 @@ def _valid_identity_filter(db: Session, project_id: int):
     return valid_ids, valid_names
 
 
-def collect_pull_casts(db: Session, project_id: int, phase: int | None = None) -> list[PullCasts]:
-    """收集项目缓存里的 v4 施法数据；phase=None 时收集全部阶段（爆发药用）。"""
+DAY_MS = 86_400_000
+# 与进度命令同口径的时间范围（以最后一场战斗为基准往前推，不是自然周/月）。
+RANGE_DAYS = {"week": 7, "2weeks": 14, "30d": 30}
+
+
+def range_cutoff_ms(fights: list, range_code: str) -> int | None:
+    """范围 → 起始 cutoff（fight.start_at 毫秒）。全部/未知返回 None。
+
+    以 fights 里最后一场为基准，与看板/进度的 recent_days 口径一致。
+    """
+    days = RANGE_DAYS.get(str(range_code or "all"))
+    if not days or not fights:
+        return None
+    latest = max(int(f.start_at) for f in fights)
+    return latest - days * DAY_MS
+
+
+def collect_pull_casts(db: Session, project_id: int, phase: int | None = None,
+                       range_code: str = "all") -> list[PullCasts]:
+    """收集项目缓存里的 v4 施法数据；phase=None 时收集全部阶段（爆发药用）。
+
+    ``range_code``：all/week/2weeks/30d，先按「最后一场战斗」基准滤把数再计算。
+    """
     from .encounters import project_encounter_fields
 
     fights = list(db.scalars(
@@ -97,6 +118,11 @@ def collect_pull_casts(db: Session, project_id: int, phase: int | None = None) -
     ))
     if not fights:
         return []
+    cutoff = range_cutoff_ms(fights, range_code)
+    if cutoff is not None:
+        fights = [f for f in fights if int(f.start_at) >= cutoff]
+        if not fights:
+            return []
     reports = {int(r.id): r for r in db.scalars(
         select(Report).where(Report.project_id == project_id))}
     query = select(FightPhaseDps).where(

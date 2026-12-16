@@ -728,7 +728,7 @@ def _legacy_identity_key(character_id, name: str, server: str) -> str:
 
 def aggregate(project_id: int, phase: int, metric: str = "ndps",
               actor_id: int | None = None, identity: str | None = None,
-              db: Session | None = None) -> dict:
+              db: Session | None = None, range_code: str = "all") -> dict:
     """聚合某项目某阶段缓存；不做 FFLogs 调用。
 
     ``identity`` 是前端使用的稳定身份键（``c:<character_id>`` 或
@@ -741,6 +741,14 @@ def aggregate(project_id: int, phase: int, metric: str = "ndps",
         select(Fight).where(Fight.project_id == project_id, Fight.is_trash == 0)
         .order_by(Fight.start_at, Fight.id)
     ))
+    if range_code and str(range_code) != "all" and fights:
+        # 与施法分析同口径：以最后一场战斗为基准往前推（局部导入避免循环依赖）。
+        from .analysis import RANGE_DAYS
+        days = RANGE_DAYS.get(str(range_code))
+        if days:
+            latest = max(int(f.start_at) for f in fights)
+            cutoff = latest - days * 86_400_000
+            fights = [f for f in fights if int(f.start_at) >= cutoff]
     rows = []
     if fights:
         rows = list(db.scalars(

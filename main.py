@@ -404,7 +404,8 @@ class FFXIVStaticParsePlugin(Star):
     _COMMAND_NAMES = frozenset({"ff14固定队帮助", "ff14固定队绑定", "ff14固定队解绑",
                                 "ff14固定队同步", "ff14固定队简介", "ff14固定队近况",
                                 "ff14固定队dps", "ff14固定队排班", "ff14固定队进度",
-                                "ff14固定队上传"})
+                                "ff14固定队上传", "ff14固定队施法", "ff14固定队gcd",
+                                "ff14固定队药轴"})
 
     @classmethod
     def _args(cls, event: AstrMessageEvent) -> list[str]:
@@ -506,6 +507,30 @@ class FFXIVStaticParsePlugin(Star):
             return
         except RuntimeError as exc:
             yield event.plain_result(f"施法出图失败：{exc}")
+            return
+        yield event.chain_result([Image(file=self._save_png(image))])
+
+    @filter.command("FF14固定队GCD", alias={"FF14固定队gcd", "FF14固定队Gcd"})
+    async def cmd_casts_gcd(self, event: AstrMessageEvent):
+        try:
+            image = await self.commands.casts_gcd(self._umo(event), self._args(event))
+        except CommandError as exc:
+            yield event.plain_result(f"GCD 失败：{exc}")
+            return
+        except RuntimeError as exc:
+            yield event.plain_result(f"GCD 出图失败：{exc}")
+            return
+        yield event.chain_result([Image(file=self._save_png(image))])
+
+    @filter.command("FF14固定队药轴")
+    async def cmd_casts_potion(self, event: AstrMessageEvent):
+        try:
+            image = await self.commands.casts_potion(self._umo(event), self._args(event))
+        except CommandError as exc:
+            yield event.plain_result(f"爆发药失败：{exc}")
+            return
+        except RuntimeError as exc:
+            yield event.plain_result(f"爆发药出图失败：{exc}")
             return
         yield event.chain_result([Image(file=self._save_png(image))])
 

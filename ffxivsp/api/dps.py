@@ -72,7 +72,7 @@ def _phase_entries(db: Session, project_id: int) -> list[dict]:
 @router.get("/projects/{project_id}/dps")
 def get_dps(project_id: int, request: Request, phase: int = Query(1, ge=1, le=50),
             metric: str = Query(""), actor_id: int | None = None,
-            identity: str | None = None,
+            identity: str | None = None, range: str = Query("all"),
             db: Session = Depends(get_db)) -> dict:
     project = project_or_404(db, project_id)
     ensure_project_access(request, db, project)
@@ -81,11 +81,15 @@ def get_dps(project_id: int, request: Request, phase: int = Query(1, ge=1, le=50
         metric = get_dps_metric(db, project_id)
     if metric not in METRICS:
         raise HTTPException(status_code=422, detail="口径不合法")
+    range_code = str(range or "all")
+    if range_code not in ("all", "week", "2weeks", "30d"):
+        raise HTTPException(status_code=422,
+                            detail="时间范围必须是：all / week / 2weeks / 30d")
     phases = _phase_entries(db, project_id)
     if not any(item["phase"] == phase for item in phases):
         phase = phases[0]["phase"]
     data = aggregate(project_id, phase, metric=metric, actor_id=actor_id,
-                     identity=identity, db=db)
+                     identity=identity, db=db, range_code=range_code)
     fights = list(db.scalars(
         select(Fight).where(Fight.project_id == project_id, Fight.is_trash == 0)
         .order_by(Fight.start_at.desc(), Fight.id.desc())

@@ -214,34 +214,41 @@ class Commands:
         token = token.strip()
         if not token:
             raise CommandError("用法：FF14固定队DPS <身份/位置> [口径] [分P] [项目id]。身份如「MT」「D1」，"
-                               "或完整「角色名@服务器@位置@职业名」。")
+                               "或完整「角色名@服务器@位置@职业名」（已结束的历史身份同样可查）。")
         with SessionLocal() as db:
             if token.upper() in POSITIONS:
                 pos = token.upper()
                 rows = list(db.scalars(select(RosterAssignment).where(
                     RosterAssignment.project_id == project_id,
                     RosterAssignment.position == pos,
-                    RosterAssignment.ends_on.is_(None),
                 )))
-                rows.sort(key=lambda r: (0 if r.kind == "regular" else 1,
-                                         r.starts_on or "", int(r.id)))
                 if not rows:
-                    raise CommandError(f"当前名册中没有在队的 {pos}。")
-                target = rows[0]
+                    raise CommandError(f"名册中从未有过 {pos}。")
+                current = [r for r in rows if r.ends_on is None]
+                if current:
+                    # 在队身份：regular 优先，其次最早开始（保持原口径）。
+                    current.sort(key=lambda r: (0 if r.kind == "regular" else 1,
+                                                r.starts_on or "", int(r.id)))
+                    target = current[0]
+                else:
+                    # 该位置已全部离任：回退到最近一段历史身份（含代打），仍可查询。
+                    rows.sort(key=lambda r: (r.starts_on or "", int(r.id)))
+                    target = rows[-1]
                 # 身份键 = i:<assignment_id>（与 DPS / 施法分析聚合口径一致，
                 # 职业内置于身份，换职业的数据各自归位）。
                 return f"i:{int(target.id)}"
 
             parts = token.split("@")
             if len(parts) != 4:
-                raise CommandError("身份格式：角色名@服务器@位置@职业名，或位置（MT/ST/D1/D2/D3/D4/H1/H2）。")
+                raise CommandError("身份格式：角色名@服务器@位置@职业名，或位置（MT/ST/D1/D2/D3/D4/H1/H2）。"
+                                   "已结束的历史身份同样可查。")
             name, server, pos, job = (p.strip() for p in parts)
             pos = pos.upper()
             rows = list(db.scalars(select(RosterAssignment).where(
                 RosterAssignment.project_id == project_id,
-                RosterAssignment.ends_on.is_(None),
             )))
             wanted_job = canonical_job(job) or job
+            matches = []
             for row in rows:
                 if str(row.position or "").upper() != pos:
                     continue
@@ -254,8 +261,15 @@ class Commands:
                 row_job = canonical_job(row.job or "") or row.job
                 if wanted_job and row_job != wanted_job:
                     continue
-                return f"i:{int(row.id)}"
-            raise CommandError(f"名册中找不到身份「{token}」（需与当前名册完全对应）。")
+                matches.append(row)
+            if not matches:
+                raise CommandError(f"名册中找不到身份「{token}」（需与名册登记完全一致，"
+                                   "支持已结束的历史身份）。")
+            # 同名同职业多段身份：优先当前在队，其次最近开始的一段（确定性）。
+            current = [m for m in matches if m.ends_on is None]
+            pool = current or matches
+            pool.sort(key=lambda r: (r.starts_on or "", int(r.id)))
+            return f"i:{int((pool[0] if current else pool[-1]).id)}"
 
     def _default_phase(self, project_id: int) -> int:
         """最远且有数据的阶段。"""
@@ -341,21 +355,51 @@ class Commands:
 
     # ---------------- 施法分析 ----------------
 
+    def _parse_cast_args(self, args: list[str], usage: str) -> tuple:
+        """解析 [分P] [时间范围] [项目id] 公共参数，返回 (phase, range, pid_token, rest)。"""
+        phase = None
+        range_value = "all"
+        pid_token = None
+        rest = list(args)
+        for token in list(rest):
+            match = re.fullmatch(r"[Pp](\d{1,2})", token)
+            if match:
+                phase = int(match.group(1))
+                rest.remove(token)
+                continue
+            if token in RANGE_ALIASES:
+                range_value = RANGE_ALIASES[token]
+                rest.remove(token)
+                continue
+            if PID_RE.match(token):
+                pid_token = token
+                rest.remove(token)
+                continue
+        if rest:
+            raise CommandError(f"无法识别的参数：{' '.join(rest)}（{usage}）")
+        return phase, range_value, pid_token
+
     async def casts(self, umo: str, args: list[str]) -> bytes:
-        """FF14固定队施法 <身份/位置> [分P] [技能名/GCD/爆发药] [项目id]。"""
+        """FF14固定队施法 <身份/位置> [分P] [技能名] [时间范围] [项目id]。"""
         if not args:
-            raise CommandError("用法：FF14固定队施法 <身份/位置> [分P] [技能名] [项目id]。"
-                               "技能名省略 = 施法概览；「GCD」= GCD 利用率；「爆发药」= 药窗轴对比。")
+            raise CommandError("用法：FF14固定队施法 <身份/位置> [分P] [技能名] [时间范围] [项目id]。"
+                               "技能名省略 = 施法概览；GCD 利用率请用「FF14固定队GCD」，"
+                               "爆发药请用「FF14固定队药轴」。")
         identity_token = args[0]
         rest = args[1:]
 
         phase = None
+        range_value = "all"
         pid_token = None
         skill_tokens: list[str] = []
         for token in list(rest):
             match = re.fullmatch(r"[Pp](\d{1,2})", token)
             if match:
                 phase = int(match.group(1))
+                rest.remove(token)
+                continue
+            if token in RANGE_ALIASES:
+                range_value = RANGE_ALIASES[token]
                 rest.remove(token)
                 continue
             if PID_RE.match(token):
@@ -369,15 +413,8 @@ class Commands:
         project_id = int(project["id"])
         identity = self._resolve_identity(project_id, identity_token)
 
-        query: dict = {"project": project_id, "identity": identity}
-        if skill_name.upper() == "GCD":
-            if phase is None:
-                phase = self._default_phase(project_id)
-            query.update({"phase": phase, "mode": "gcd"})
-            return await self._render_or_raise("casts", query)
-        if skill_name in ("爆发药", "药"):
-            query.update({"mode": "potion"})
-            return await self._render_or_raise("casts", query)
+        query: dict = {"project": project_id, "identity": identity,
+                       "range": range_value}
         if not skill_name:
             if phase is None:
                 phase = self._default_phase(project_id)
@@ -388,7 +425,7 @@ class Commands:
         from ..ffxivsp.services import skilldb
         hits = skilldb.find_by_name(skill_name)
         if not hits:
-            raise CommandError(f"技能库中找不到「{skill_name}」。可试：GCD / 爆发药，或核对技能全名。")
+            raise CommandError(f"技能库中找不到「{skill_name}」。请核对技能全名。")
         action_ids = {int(h["action_id"]) for h in hits}
         if len(action_ids) > 1:
             names = "、".join(sorted({str(h.get("class_job_name") or h.get("class_job") or "?") for h in hits}))
@@ -397,6 +434,42 @@ class Commands:
             phase = self._default_phase(project_id)
         query.update({"phase": phase, "mode": "skill", "action_id": sorted(action_ids)[0]})
         return await self._render_or_raise("casts", query)
+
+    async def casts_gcd(self, umo: str, args: list[str]) -> bytes:
+        """FF14固定队GCD <身份/位置> [分P] [时间范围] [项目id]。
+
+        必须带身份：GCD 利用率图与断档提醒都是单人视角。
+        """
+        usage = "用法：FF14固定队GCD <身份/位置> [分P] [时间范围] [项目id]"
+        if not args:
+            raise CommandError(usage)
+        identity_token = args[0]
+        phase, range_value, pid_token = self._parse_cast_args(args[1:], usage)
+        project, _ = self.resolve_project([pid_token] if pid_token else [], umo)
+        project_id = int(project["id"])
+        identity = self._resolve_identity(project_id, identity_token)
+        if phase is None:
+            phase = self._default_phase(project_id)
+        return await self._render_or_raise("casts", {
+            "project": project_id, "identity": identity, "phase": phase,
+            "range": range_value, "mode": "gcd"})
+
+    async def casts_potion(self, umo: str, args: list[str]) -> bytes:
+        """FF14固定队药轴 <身份/位置> [时间范围] [项目id]。"""
+        usage = "用法：FF14固定队药轴 <身份/位置> [时间范围] [项目id]"
+        if not args:
+            raise CommandError(usage)
+        identity_token = args[0]
+        phase, range_value, pid_token = self._parse_cast_args(args[1:], usage)
+        if phase is not None:
+            raise CommandError("爆发药是战斗级分析，不支持分 P 参数。"
+                               f"（{usage}）")
+        project, _ = self.resolve_project([pid_token] if pid_token else [], umo)
+        project_id = int(project["id"])
+        identity = self._resolve_identity(project_id, identity_token)
+        return await self._render_or_raise("casts", {
+            "project": project_id, "identity": identity,
+            "range": range_value, "mode": "potion"})
 
     # ---------------- 排班 ----------------
 

@@ -415,7 +415,7 @@ RENDER_PAGES = [
     ("dps", f"{BASE_URL}/render/dps.html?project={PROJ_ID}&phase=2&metric=rdps", 760),
     ("dps_identity", f"{BASE_URL}/render/dps.html?project={PROJ_ID}&phase=4&metric=ndps&identity=i:1", 760),
     ("casts_gcd", f"{BASE_URL}/render/casts.html?project={PROJ_ID}&phase=3&identity=i:1&mode=gcd", 900),
-    ("casts_gcd_d2", f"{BASE_URL}/render/casts.html?project={PROJ_ID}&phase=3&identity=i:6&mode=gcd", 900),
+    ("casts_gcd_d2", f"{BASE_URL}/render/casts.html?project={PROJ_ID}&phase=3&identity=i:6&mode=gcd&range=30d", 900),
     ("casts_skill", f"{BASE_URL}/render/casts.html?project={PROJ_ID}&phase=2&identity=i:1&mode=skill&action_id={MT_GCD_ID}", 900),
     ("casts_potion", f"{BASE_URL}/render/casts.html?project={PROJ_ID}&identity=i:1&mode=potion", 900),
     ("schedule", f"{BASE_URL}/render/schedule.html?project={PROJ_ID}", 760),
