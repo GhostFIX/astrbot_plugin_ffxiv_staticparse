@@ -191,5 +191,15 @@ class TestSkillOverview(unittest.TestCase):
         self.assertGreater(data["max"]["count"], data["median"])
 
 
+class TestIdentityKeyRouting(unittest.TestCase):
+    """身份键口径：施法分析的消费端对键不透明，但未登记身份不能出现。"""
+
+    def test_log_for_returns_actor_log(self):
+        pull = make_pull(1, {7: [(0, GCD_A), (2500, GCD_B)]},
+                         idents(("i:1", 7, "D1")))
+        self.assertEqual(len(pull.log_for("i:1")), 2)
+        self.assertIsNone(pull.log_for("nope"))
+
+
 if __name__ == "__main__":
     unittest.main()

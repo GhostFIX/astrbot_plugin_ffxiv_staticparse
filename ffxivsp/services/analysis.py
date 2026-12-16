@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session
 from ..models import Character, Fight, FightParticipant, FightPhaseDps, Report, RosterAssignment
 from . import skilldb
 from .dps import (
-    CASTS_VERSION, _participants, _roster_positions, normalize_cached_player,
+    CASTS_VERSION, _participants, normalize_cached_player,
     phase_windows, usable_windows,
 )
 
@@ -87,15 +87,6 @@ def _valid_identity_filter(db: Session, project_id: int):
     return valid_ids, valid_names
 
 
-def _identity_key(cid, name: str, server: str) -> str:
-    if cid is not None:
-        try:
-            return f"c:{int(cid)}"
-        except (TypeError, ValueError):
-            pass
-    return f"n:{name}|{server}"
-
-
 def collect_pull_casts(db: Session, project_id: int, phase: int | None = None) -> list[PullCasts]:
     """收集项目缓存里的 v4 施法数据；phase=None 时收集全部阶段（爆发药用）。"""
     from .encounters import project_encounter_fields
@@ -114,8 +105,19 @@ def collect_pull_casts(db: Session, project_id: int, phase: int | None = None) -
         query = query.where(FightPhaseDps.phase == int(phase))
     rows = {(int(r.fight_id), int(r.phase)): r for r in db.scalars(query)}
     participants = _participants(db, fights)
-    position_by_char, position_by_char_job = _roster_positions(db, project_id)
     valid_ids, valid_names = _valid_identity_filter(db, project_id)
+    # 身份路由与 dps.aggregate 同口径：每场按「当天在队 + 职业一致」严格匹配到
+    # assignment（身份键 i:<assignment_id>，职业 / 位置来自身份本身）；落不到
+    # 任何身份的战斗不参与施法分析。
+    from ..core.timeutil import local_date
+    from .fight_identity import IdentityDirectory
+
+    directory = IdentityDirectory(db, project_id)
+    char_rows = {int(c.id): c for c in db.scalars(
+        select(Character).where(Character.project_id == project_id))}
+    char_by_name_server = {
+        (str(c.name or ""), str(c.server or "")): int(c.id) for c in char_rows.values()
+    }
     from ..models import Project
     project = db.get(Project, project_id)
     level = skilldb.pick_level(
@@ -150,6 +152,7 @@ def collect_pull_casts(db: Session, project_id: int, phase: int | None = None) -
             except Exception:  # noqa: BLE001
                 players = []
             identities: dict = {}
+            day = local_date(int(fight.start_at))
             for player in players if isinstance(players, list) else []:
                 if not isinstance(player, dict):
                     continue
@@ -164,24 +167,31 @@ def collect_pull_casts(db: Session, project_id: int, phase: int | None = None) -
                 name = str(player.get("name") or meta.get("name") or "")
                 server = str(player.get("server") or meta.get("server") or "")
                 if valid_ids:
+                    if cid is None and (name, server) in valid_names:
+                        cid = char_by_name_server.get((name, server))
                     if cid is not None and int(cid) in valid_ids:
                         pass
                     elif (name, server) in valid_names:
                         pass
                     else:
                         continue
-                key = _identity_key(cid, name, server)
+                job = str(player.get("job") or meta.get("job") or "")
+                assignment_id = (directory.strict_match(
+                    int(cid), job, day) if cid is not None else None)
+                if assignment_id is None:
+                    continue  # 未登记身份不参与施法分析
+                key = f"i:{int(assignment_id)}"
                 if key in identities:
                     continue
-                job = str(player.get("job") or meta.get("job") or "")
-                position = ""
-                if cid is not None:
-                    position = (position_by_char_job.get((int(cid), job))
-                                or position_by_char.get(int(cid)) or "")
+                member = directory.get(assignment_id)
                 normalize_cached_player(player, row.window_ms, row.downtime_ms)
                 identities[key] = {
-                    "actor_id": actor_id, "character_id": cid, "name": name,
-                    "server": server, "job": job, "position": position,
+                    "actor_id": actor_id,
+                    "character_id": (int(member.character_id) if member else None),
+                    "name": (member.name if member else "") or name,
+                    "server": (member.server if member else "") or server,
+                    "job": (member.job if member else "") or job,
+                    "position": (member.effective_position if member else None) or "",
                     "active_ms": float(player.get("active_ms") or 0),
                 }
             out.append(PullCasts(fight=fight, window=window, row=row, level=level,
@@ -274,8 +284,8 @@ def phase_gcd_overview(pulls: list[PullCasts], identity: str) -> dict:
 
 
 def fight_label(fight: Fight) -> str:
-    from datetime import datetime
-    dt = datetime.fromtimestamp(int(fight.start_at) / 1000)
+    from ..core.timeutil import to_local
+    dt = to_local(int(fight.start_at))
     return f"{dt.month:02d}-{dt.day:02d} 第{int(fight.id)}把"
 
 
@@ -433,6 +443,8 @@ def _potion_windows_for_pull(pull: PullCasts) -> list[dict]:
                      if int(m["actor_id"]) == int(actor_id)), None)
         if meta is None:
             continue
+        identity_key = next((k for k, m in pull.identities.items()
+                             if int(m["actor_id"]) == int(actor_id)), "")
         for ms, aid in entries:
             if not skilldb.is_potion(aid):
                 continue

@@ -2,7 +2,13 @@ __pycache__/
 *.pyc
 *.pyo
 .pytest_cache/
-data/
+# data/skills 技能库随仓库发布（运行时实例数据走各自的 data_dir，不入库）。
+data/*
+!data/skills/
+data/skills/icons/*
+!data/skills/icons/*.png
+# 运行时把技能图标发布进面板视图目录（插件启动时自动拷贝），不入库。
+views/panel/skill-icons/
 instance/
 *.tmp
 .DS_Store

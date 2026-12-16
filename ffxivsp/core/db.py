@@ -188,3 +188,26 @@ def init_db() -> None:
     _migrate_project_pid(engine)
     _relax_schedule_version_start(engine)
     _backfill_clear_snapshots(engine)
+    _drop_legacy_casts_cache(engine)
+
+
+def _drop_legacy_casts_cache(target: Engine) -> None:
+    """清除 v3 及更早的施法缓存，让施法数据从零开始（v4 events 口径）。
+
+    v4 改走 events 时间流，旧版本缓存没有 ``__log``，无法升级只能重拉；
+    启动时统一清空避免旧数据半新半旧，也避免打开 DPS 页时自动触发补拉。
+    幂等：只影响带 ``"__v":N``（N<4）的行，v4 / 空串行不动。
+    """
+    if target.dialect.name != "sqlite":
+        return
+    inspector = inspect(target)
+    if "fight_phase_dps" not in inspector.get_table_names():
+        return
+    with target.begin() as connection:
+        result = connection.execute(text(
+            "UPDATE fight_phase_dps SET casts_json = '' "
+            "WHERE casts_json != '' "
+            "AND instr(casts_json, '\"__v\"\\:4') = 0"))
+    if result.rowcount:
+        logger.info("数据库迁移：已清除 %d 行 v3 及更早施法缓存（v4 重拉）",
+                    result.rowcount)

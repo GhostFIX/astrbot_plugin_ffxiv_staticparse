@@ -16,7 +16,25 @@ import threading
 from functools import lru_cache
 from pathlib import Path
 
-SKILLS_DIR = Path(__file__).resolve().parents[2] / "data" / "skills"
+SKILL_PACK_CANDIDATES = [
+    # 实例 data_dir 优先（用户可投放更新包），其次随仓库发布的 data/skills。
+    Path(__file__).resolve().parents[2] / "data" / "skills",
+]
+
+
+def _skills_dir() -> Path:
+    try:
+        from ..core.config import settings
+        SKILL_PACK_CANDIDATES.insert(0, settings.data_dir / "skills")
+    except Exception:  # noqa: BLE001
+        pass
+    for candidate in SKILL_PACK_CANDIDATES:
+        if (candidate / "100" / "skills.json").exists():
+            return candidate
+    return SKILL_PACK_CANDIDATES[-1]
+
+
+SKILLS_DIR = _skills_dir()
 LEVELS = (70, 80, 90, 100)
 GCD_CATEGORIES = {2, 3}  # 2=魔法 3=战技
 OGCD_CATEGORY = 4  # 能力

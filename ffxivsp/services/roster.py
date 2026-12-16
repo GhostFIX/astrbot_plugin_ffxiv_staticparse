@@ -245,12 +245,14 @@ def _comp_hash(ids: set[int]) -> str | None:
     return hashlib.sha1(raw).hexdigest()[:16]
 
 
-def unregistered_fights_by_character(db: Session, project_id: int) -> dict[int, int]:
-    """{character_id: 以未登记身份出现的战斗场数}（与场次页 assignment_status 同口径）。
+def unregistered_detail_by_character(db: Session, project_id: int) -> dict[int, list[dict]]:
+    """{character_id: 未登记身份明细}（与场次页 assignment_status 同口径）。
 
     「未登记身份」= 该角色的参战行按严格匹配（战斗当天在队 + 职业一致）
     落不到任何名册 assignment：当天不在队 / 职业对不上（换职业、改名期、
     补录遗漏）。路人（character_id 为空）不在此统计，他们走候选补录流程。
+    每条明细：fight_id（内部 id）、ext_id（FFLogs 场次号）、date（开始毫秒）、
+    label（展示用「MM-DD 第N把」）、job（该场参战职业）。按时间从最早开始排列。
     """
     fights = list(db.scalars(
         select(Fight).where(Fight.project_id == project_id, Fight.is_trash == 0)
@@ -258,20 +260,33 @@ def unregistered_fights_by_character(db: Session, project_id: int) -> dict[int, 
     if not fights:
         return {}
     views = build_fight_views(db, project_id, fights)
+    fight_by_id = {int(f.id): f for f in fights}
     rows = db.execute(
         select(FightParticipant.fight_id, FightParticipant.actor_id,
-               FightParticipant.character_id)
+               FightParticipant.character_id, FightParticipant.job)
         .where(FightParticipant.fight_id.in_([int(fight.id) for fight in fights]))
     ).all()
-    out: dict[int, int] = {}
-    for fight_id, actor_id, character_id in rows:
+    out: dict[int, list[dict]] = {}
+    for fight_id, actor_id, character_id, job in rows:
         if character_id is None:
             continue
         view = views.get(int(fight_id))
         if view is None or int(actor_id) in (view.get("matched_by_actor") or {}):
             continue
-        key = int(character_id)
-        out[key] = out.get(key, 0) + 1
+        fight = fight_by_id.get(int(fight_id))
+        if fight is None:
+            continue
+        from ..core.timeutil import to_local
+        dt = to_local(int(fight.start_at))
+        out.setdefault(int(character_id), []).append({
+            "fight_id": int(fight.id),
+            "ext_id": int(fight.fight_id or 0),
+            "date": int(fight.start_at),
+            "label": f"{dt.month:02d}-{dt.day:02d} 第{int(fight.fight_id or 0)}把",
+            "job": str(job or ""),
+        })
+    for items in out.values():
+        items.sort(key=lambda item: int(item["date"]))
     return out
 
 
@@ -370,7 +385,7 @@ def roster_payload(db: Session, project_id: int, day: str | None = None) -> list
     today = day or local_date(now_ms())
     jobs_map = roster_jobs(db, project_id)
     spans = identity_spans(db, project_id)
-    unregistered = unregistered_fights_by_character(db, project_id)
+    unregistered = unregistered_detail_by_character(db, project_id)
     # 当前（today / 指定日期）生效的手动安排，随名册一起返回给前端。
     current_assignments = assignments_by_identity_for_day(db, project_id, today)
     rows = db.execute(
@@ -429,7 +444,9 @@ def roster_payload(db: Session, project_id: int, day: str | None = None) -> list
             "icon_label": icon["label"],
             "tenure": tenure_rows,
             # 该角色以未登记身份出现的战斗场数（0 = 不显示徽标）。
-            "unregistered_fights": int(unregistered.get(character_id, 0)),
+            "unregistered_fights": len(unregistered.get(character_id) or []),
+            # 未登记明细（旧→新，最多 30 条；前端点徽标展开）。
+            "unregistered_detail": (unregistered.get(character_id) or [])[:30],
             # 当天生效的手动安排（没有时全部为 None）。
             "assignment_id_current": assignment_bucket.get("id"),
             "assignment_kind": assignment_bucket.get("kind") or kind,

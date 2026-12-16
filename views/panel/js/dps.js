@@ -70,7 +70,7 @@ export async function renderDpsPage(el, project, me) {
       projectId: project.id, phase: 1, metric: null, identity: null,
       data: null, skills: {}, syncLimit: 50, range: "30", castRange: "30",
       abilityKey: null, skillVersion: "", showTeam: true, searchError: "",
-      searchText: "", castAuto: {}, itemMap: null,
+      searchText: "", itemMap: null,
       gcd: null, gaps: null, potionData: null, potionGroupSel: {},
     };
   }
@@ -118,7 +118,6 @@ async function load(el, project, me) {
     }
     await loadCastsExtras(project);
     render(el, project, me);
-    void ensureCasts(el, project, me);
   } catch (error) {
     root.innerHTML = `<div class="empty">${esc(error.message)}</div>`;
   }
@@ -214,6 +213,8 @@ function render(el, project, me) {
           <div class="dps-cap-line">
             <input type="number" min="1" max="200" step="1" value="${state.syncLimit}" data-dps-limit aria-label="单次补拉上限">
             <button class="btn sm primary" data-dps-sync ${me ? "" : "disabled"}>从最新补缺</button>
+            <button class="btn sm" data-dps-casts-sync ${me ? "" : "disabled"}
+              title="按把补齐缺失的施法数据（events），进度见顶栏任务胶囊">补施法数据</button>
           </div>
           <div class="dps-sync-meta">
             <span>${esc(phaseText)} · 已缓存 ${data.phase_cached || 0} / 已完成 ${data.phase_completed || 0} 把 · 缺口 ${missing}</span>
@@ -232,6 +233,10 @@ function render(el, project, me) {
           ${state.searchError ? `<span class="dps-search-error">${esc(state.searchError)}</span>` : ""}
         </div>
       </div>
+      ${(data.unregistered && data.unregistered.length)
+        ? `<div class="dps-unregistered-note">⚠ ${data.unregistered.map((u) =>
+            `${esc(u.name)} 有 ${u.fights} 把未登记身份未计入`).join("；")}
+            <span class="muted">（当天不在队 / 职业不一致，名册页可核对）</span></div>` : ""}
     </section>
     <div class="dps-cards">
       <div class="dps-card"><span>已完成把数</span><b>${data.phase_completed || 0}</b><small>已缓存 ${data.phase_cached || 0} 把</small></div>
@@ -1106,6 +1111,20 @@ function searchPlayer(query) {
   }) || null;
 }
 
+/** 点击后即时反馈：立刻按当前 state 刷新左侧高亮，右侧图表区盖「加载中」遮罩，再发起加载。
+ *  加载完成 render 会重建 DOM，遮罩随之消失；失败时 load 会用错误页替换整页，也不会残留。 */
+function feedbackAndLoad(el, project, me) {
+  el.querySelectorAll("[data-dps-identity]").forEach((b) =>
+    b.classList.toggle("selected", b.dataset.dpsIdentity === state.identity));
+  el.querySelectorAll("[data-dps-phase]").forEach((b) =>
+    b.classList.toggle("active", Number(b.dataset.dpsPhase) === state.phase));
+  el.querySelectorAll("[data-dps-metric]").forEach((b) =>
+    b.classList.toggle("active", b.dataset.dpsMetric === state.metric));
+  el.querySelectorAll(".dps-trend-wrap, .dps-ability-split, .dps-cast-trend, .dps-gaps-card, .dps-potion-card")
+    .forEach((node) => node.classList.add("dps-loading"));
+  return load(el, project, me);
+}
+
 function bind(el, project, me) {
   el.querySelectorAll("[data-dps-phase]").forEach((btn) => {
     btn.onclick = async () => {
@@ -1114,14 +1133,14 @@ function bind(el, project, me) {
       state.abilityKey = null;
       state.searchError = "";
       state.searchText = "";
-      await load(el, project, me);
+      await feedbackAndLoad(el, project, me);
     };
   });
   el.querySelectorAll("[data-dps-metric]").forEach((btn) => {
     btn.onclick = async () => {
       state.metric = btn.dataset.dpsMetric;
       state.abilityKey = null;
-      await load(el, project, me);
+      await feedbackAndLoad(el, project, me);
     };
   });
   el.querySelectorAll("[data-dps-identity]").forEach((btn) => {
@@ -1130,7 +1149,7 @@ function bind(el, project, me) {
       state.abilityKey = null;
       state.searchError = "";
       state.searchText = "";
-      await load(el, project, me);
+      await feedbackAndLoad(el, project, me);
     };
   });
   el.querySelectorAll("[data-dps-ability-key]").forEach((node) => {
@@ -1145,7 +1164,7 @@ function bind(el, project, me) {
       state.abilityKey = null;
       state.searchError = "";
       state.searchText = "";
-      await load(el, project, me);
+      await feedbackAndLoad(el, project, me);
     };
   });
   el.querySelectorAll("[data-dps-pgroup]").forEach((chip) => {
@@ -1200,7 +1219,7 @@ function bind(el, project, me) {
     state.identity = found.key;
     state.abilityKey = null;
     state.searchError = "";
-    await load(el, project, me);
+    await feedbackAndLoad(el, project, me);
   };
   if (query) query.onclick = applySearch;
   if (search) {
@@ -1227,33 +1246,25 @@ function bind(el, project, me) {
     } catch (error) { toast(error.message, true); }
     finally { sync.disabled = false; }
   };
+  const castsSync = el.querySelector("[data-dps-casts-sync]");
+  if (castsSync) castsSync.onclick = async () => {
+    if (!me) return;
+    castsSync.disabled = true;
+    try {
+      const result = await api.post(`/projects/${project.id}/dps/casts`, {
+        limit: state.syncLimit,
+      });
+      if (result.job) {
+        toast(`施法补拉任务已启动：${result.job.id}（进度见顶栏任务胶囊）`);
+        window.ffxivspRefreshJobs?.();
+        await waitJob(project.id, result.job.id, el, project, me);
+      } else {
+        toast(result.message || "没有需要补拉的施法数据");
+      }
+    } catch (error) { toast(error.message, true); }
+    finally { castsSync.disabled = false; }
+  };
 }
-
-async function ensureCasts(el, project, me) {
-  const data = state.data;
-  if (!data || !me || !data.casts_missing || state.castAuto[state.phase]) return;
-  state.castAuto[state.phase] = true;
-  try {
-    const result = await api.post(`/projects/${project.id}/dps/casts`, {
-      limit: 50,
-    });
-    if (!result.job) return;
-    toast("正在补拉技能施法数据（按把补齐全部阶段）…");
-    window.ffxivspRefreshJobs?.();
-    for (let i = 0; i < 180; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-      const job = await api.get(`/projects/${project.id}/dps/jobs/${result.job.id}`);
-      if (job.status === "done" || job.status === "error") break;
-    }
-    window.ffxivspRefreshJobs?.();
-    state.potionData = null;
-    await load(el, project, me);
-  } catch (error) {
-    // 不把一次失败变成无限重试；下次刷新页面再试。
-    toast(`施法数据补拉失败：${error.message}`, true);
-  }
-}
-
 
 async function waitJob(projectId, jobId, el, project, me) {
   for (let i = 0; i < 180; i += 1) {

@@ -492,6 +492,11 @@ export function jobProgressText(job) {
     if (Number.isFinite(value) && value > 0) parts.push(`${label} ${value}`);
   }
   const errors = Array.isArray(job.errors) ? job.errors : [];
+  // 有失败时透出第一条错误（截断），不然只剩「失败 N」看不出原因。
+  if (errors.length && (Number(job.failed) > 0 || job.status === "error")) {
+    const first = String(errors[0] || "");
+    if (first) parts.push(first.length > 80 ? `${first.slice(0, 80)}…` : first);
+  }
   if (!parts.length && errors.length) return errors[0];
   return parts.join(" · ");
 }
@@ -524,8 +529,8 @@ export function jobFromResponse(res) {
   return null;
 }
 
-/** 任务是否还值得显示：运行中 / 排队中，或最近两分钟内完成（给结果一个可见窗口）。 */
-export function isActiveJob(job, now = Date.now(), doneTtlMs = 120_000) {
+/** 任务是否还值得显示：运行中 / 排队中，或最近 10 分钟内完成（给结果一个可见窗口）。 */
+export function isActiveJob(job, now = Date.now(), doneTtlMs = 600_000) {
   if (!job) return false;
   const status = String(job.status || "");
   if (status === "running" || status === "queued") return true;

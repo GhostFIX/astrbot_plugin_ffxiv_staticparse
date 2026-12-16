@@ -87,13 +87,14 @@ query { rateLimitData { limitPerHour pointsSpentThisHour pointsResetIn } }"""
 
 # events（dataType: Casts）只取 type=="cast"：即时技能单次 cast 事件；
 # 读条技能 cast 事件 = 读条完成时刻，即 GCD 循环起点（xivanalysis 同口径）。
+# 注意：events.data 的类型是标量 JSON，GraphQL 里不能写子选择，整段原样取回后本地过滤字段。
 CAST_EVENTS_QUERY = """
 query ($code: String!, $start: Float!, $end: Float!, $filter: String!) {
   reportData {
     report(code: $code) {
       events(startTime: $start, endTime: $end, dataType: Casts,
              filterExpression: $filter) {
-        data { timestamp type sourceID abilityGameID }
+        data
         nextPageTimestamp
       }
     }
@@ -120,7 +121,10 @@ def fetch_cast_events(client: "FflogsClient", code: str, start: float, end: floa
         report = ((data.get("reportData") or {}).get("report")) or {}
         page = report.get("events") or {}
         batch = page.get("data") or []
-        events.extend(item for item in batch if isinstance(item, dict))
+        # data 是 JSON 标量整段返回：本地再做一层 type=="cast" 过滤，
+        # 不依赖 filterExpression 的服务端行为。
+        events.extend(item for item in batch
+                      if isinstance(item, dict) and item.get("type") == "cast")
         nxt = page.get("nextPageTimestamp")
         if not nxt or not batch:
             break

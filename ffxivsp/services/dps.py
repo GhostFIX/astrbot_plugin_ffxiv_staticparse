@@ -23,6 +23,7 @@ from typing import Iterable
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from ..core.timeutil import local_date
 from ..models import (
     Character, Fight, FightParticipant, FightPhaseDps, Project, Report,
     RosterAssignment, now_ms,
@@ -700,27 +701,14 @@ def normalize_cached_player(player: dict, window_ms: int, downtime_ms: int) -> d
     return player
 
 
-def _identity_key(character_id, name: str, server: str) -> str:
+def _legacy_identity_key(character_id, name: str, server: str) -> str:
+    """无名册项目的兜底身份键（有名册时一律走 i:<assignment_id>）。"""
     if character_id is not None:
         try:
             return f"c:{int(character_id)}"
         except (TypeError, ValueError):
             pass
     return f"n:{name}|{server}"
-
-
-def _roster_positions(db: Session, project_id: int) -> tuple[dict[int, str], dict[tuple[int, str], str]]:
-    by_char: dict[int, str] = {}
-    by_char_job: dict[tuple[int, str], str] = {}
-    for row in db.scalars(
-        select(RosterAssignment).where(RosterAssignment.project_id == project_id)
-    ):
-        cid = int(row.character_id)
-        if row.position and cid not in by_char:
-            by_char[cid] = str(row.position)
-        if row.position and row.job:
-            by_char_job[(cid, str(row.job))] = str(row.position)
-    return by_char, by_char_job
 
 
 def aggregate(project_id: int, phase: int, metric: str = "ndps",
@@ -768,7 +756,17 @@ def aggregate(project_id: int, phase: int, metric: str = "ndps",
         for cid in valid_ids if cid in char_by_id
     }
     participants = _participants(db, fights)
-    position_by_char, position_by_char_job = _roster_positions(db, project_id)
+    # 身份路由（与名册 / 出勤同口径）：每场战斗按「当天在队 + 职业一致」严格
+    # 匹配到 assignment，身份键 = i:<assignment_id>，职业 / 位置直接来自
+    # 身份本身。落不到任何身份的战斗 = 未登记，不计入对比（见 unregistered）。
+    # 项目完全没有名册时退回旧的 c:/n: 键，保证 DPS 页仍可用。
+    from .fight_identity import IdentityDirectory
+
+    directory = IdentityDirectory(db, project_id)
+    char_by_name_server = {
+        (str(row.name or ""), str(row.server or "")): int(row.id) for row in char_rows
+    }
+    unregistered_fights: dict[int, dict] = {}
 
     pulls: list[dict] = []
     identities: dict[str, dict] = {}
@@ -824,13 +822,36 @@ def aggregate(project_id: int, phase: int, metric: str = "ndps",
                 job = str(player.get("job") or meta.get("job") or "")
                 # 名册过滤：有角色 ID 用 ID；否则用名字+服务器。野人不进对比。
                 if valid_ids:
+                    if cid is None and (name, server) in valid_names:
+                        cid = char_by_name_server.get((name, server))
                     if cid is not None and int(cid) in valid_ids:
                         pass
                     elif (name, server) in valid_names:
                         pass
                     else:
                         continue
-                identity_key = _identity_key(cid, name, server)
+                if directory.members:
+                    day = local_date(int(fight.start_at))
+                    assignment_id = (directory.strict_match(
+                        int(cid), job, day) if cid is not None else None)
+                    if assignment_id is None:
+                        # 未登记身份（当天不在队 / 职业不一致）：不计入任何身份。
+                        if cid is not None and int(cid) in valid_ids:
+                            bucket = unregistered_fights.setdefault(int(cid), {
+                                "character_id": int(cid), "name": name, "fights": set(),
+                            })
+                            bucket["name"] = bucket["name"] or name
+                            bucket["fights"].add(int(fight.id))
+                        continue
+                    member = directory.get(assignment_id)
+                    identity_key = f"i:{int(assignment_id)}"
+                    name = (member.name if member else "") or name
+                    server = (member.server if member else "") or server
+                    job = (member.job if member else "") or job
+                    position = (member.effective_position if member else None) or ""
+                else:
+                    identity_key = _legacy_identity_key(cid, name, server)
+                    position = ""
                 normalize_cached_player(player, row.window_ms, row.downtime_ms)
                 n_value = float(player.get("n") or 0)
                 r_value = float(player.get("r") or 0)
@@ -848,10 +869,6 @@ def aggregate(project_id: int, phase: int, metric: str = "ndps",
                     value = a_value
                 else:
                     value = n_value
-                position = ""
-                if cid is not None:
-                    position = (position_by_char_job.get((int(cid), job))
-                                or position_by_char.get(int(cid)) or "")
                 player["identity_key"] = identity_key
                 player["character_id"] = cid
                 player["name"] = name
@@ -875,6 +892,8 @@ def aggregate(project_id: int, phase: int, metric: str = "ndps",
                 item = identities.setdefault(identity_key, {
                     "key": identity_key,
                     "character_id": cid,
+                    "assignment_id": (int(assignment_id)
+                                    if identity_key.startswith("i:") else None),
                     "actor_id": actor_int,
                     "name": name,
                     "server": server,
@@ -1047,10 +1066,20 @@ def aggregate(project_id: int, phase: int, metric: str = "ndps",
         "team_damage_median": team_median,
         "roster_count": roster_count,
         "covered_count": covered_count,
-        "casts_missing": sum(1 for row in rows if not row.casts_json),
+        # 施法缺口 = 未拉取 或 缓存版本旧（如 v3 → v4 需重拉 events）。
+        "casts_missing": sum(
+            1 for row in rows
+            if not row.casts_json or f'"__v":{CASTS_VERSION}' not in row.casts_json),
         "abilities": abilities,
         "cast_series": cast_series,
         "potions": potions_out,
+        # 有角色但落不到任何身份的战斗（当天不在队 / 职业不一致），不计入对比。
+        "unregistered": [
+            {"character_id": bucket["character_id"], "name": bucket["name"],
+             "fights": len(bucket["fights"])}
+            for bucket in sorted(unregistered_fights.values(),
+                                 key=lambda b: (b["name"] or "", b["character_id"]))
+        ],
     }
 
 

@@ -1808,8 +1808,13 @@ export function rosterTableHTML(roster, canEdit, assignments = [], options = {})
     // （当天不在队 / 职业不一致）；同角色多条 assignment 取最大值。
     const unregisteredFights = group.rows.reduce(
       (max, row) => Math.max(max, Number(row.unregistered_fights) || 0), 0);
+    const unregisteredDetail = ((group.rows.find(
+      (row) => (Number(row.unregistered_fights) || 0) === unregisteredFights) || {})
+      .unregistered_detail) || [];
     const unregisteredBadge = unregisteredFights > 0
-      ? `<span class="badge warn" data-tip="有 ${unregisteredFights} 场战斗未匹配到名册身份（当天不在队或职业不一致），可在场次 / 考勤页核对这些记录">未登记 ×${unregisteredFights}</span>`
+      ? `<button type="button" class="badge warn roster-unregistered-toggle"
+          data-unregistered-toggle="${index}"
+          data-tip="有 ${unregisteredFights} 场战斗未匹配到名册身份（当天不在队或职业不一致），点击展开明细">未登记 ×${unregisteredFights} ▾</button>`
       : "";
     const parent = `<tr class="roster-parent-row" data-roster-row data-roster-group="${index}"
       data-search="${esc(search)}" data-positions="${esc([...positions].join(" "))}"
@@ -1882,7 +1887,20 @@ export function rosterTableHTML(roster, canEdit, assignments = [], options = {})
         </td>
       </tr>`;
     }).join("");
-    return `${parent}${children}`;
+    const unregisteredRow = unregisteredDetail.length
+      ? `<tr class="roster-unregistered-row" data-unregistered-row="${index}" hidden>
+        <td colspan="4">
+          <div class="roster-unregistered-list">
+            ${unregisteredDetail.slice(0, 10).map((item) => {
+              const job = item.job ? jobInfo(item.job).full : "未知职业";
+              return `<span class="roster-unregistered-item">${esc(item.label)} · ${esc(job)}</span>`;
+            }).join("")}
+            ${unregisteredDetail.length > 10
+              ? `<span class="muted sm">……等 ${unregisteredDetail.length} 场（可在场次页核对）</span>` : ""}
+          </div>
+        </td>
+      </tr>` : "";
+    return `${parent}${children}${unregisteredRow}`;
   }).join("");
   return `<div class="table-wrap"><table class="list roster-table"><thead><tr>
       <th>角色</th><th>位置</th><th>当前分配</th><th>状态</th>
@@ -1966,6 +1984,14 @@ function bindRosterToggles(el) {
       el.querySelectorAll(`[data-roster-child="${group}"]`).forEach((row) => {
         row.hidden = !next;
       });
+    };
+  });
+  // 未登记身份徽标：点击展开 / 收起明细行（列出每场的时间与参战职业）。
+  el.querySelectorAll("[data-unregistered-toggle]").forEach((btn) => {
+    btn.onclick = () => {
+      const row = el.querySelector(
+        `[data-unregistered-row="${btn.dataset.unregisteredToggle}"]`);
+      if (row) row.hidden = !row.hidden;
     };
   });
 }

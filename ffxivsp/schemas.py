@@ -305,6 +305,8 @@ class RosterItemOut(BaseModel):
     in_team: bool = True
     # 该角色以未登记身份出现的战斗场数（名册页「未登记 ×N」徽标，0 = 不显示）。
     unregistered_fights: int = 0
+    # 未登记明细（旧→新，最多 30 条；名册页点徽标展开）。
+    unregistered_detail: list[dict] = Field(default_factory=list)
     # 旧口径别名：joined_on / left_on（left_on 结束日不含）。
     joined_on: str | None = None
     left_on: str | None = None

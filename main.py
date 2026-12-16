@@ -108,7 +108,7 @@ async def _read_json_body() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-@register(PLUGIN_NAME, "GhostFIX", "FFXIV 固定队工具：项目 / 名册 / 排班 / FFLogs 进度与 DPS 管理", "0.2.0-a")
+@register(PLUGIN_NAME, "GhostFIX", "FFXIV 固定队工具：项目 / 名册 / 排班 / FFLogs 进度与 DPS 管理", "0.2.1-a")
 class FFXIVStaticParsePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -135,6 +135,11 @@ class FFXIVStaticParsePlugin(Star):
         self.store = Store(self.data_dir / "plugin_state.json")
         self.client = InternalClient(self.port)
         self.commands = Commands(self)
+        # 面板由 AstrBot Dashboard 同源托管（views/panel），浏览器只触达视图目录，
+        # 访问不到回环服务上的 /skill-icons；把图标同步进视图目录，随面板静态
+        # 资源发布，与职业图标（views/panel/icons/jobs）同机制生效。
+        self._sync_skill_icons()
+
         self._server_thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._scheduler = None
@@ -156,6 +161,49 @@ class FFXIVStaticParsePlugin(Star):
 
         context.register_web_api(f"/{PLUGIN_NAME}/api", self._api_tunnel, ["POST"],
                                  "FFXIVStaticParse 面板 API 隧道")
+
+    def _sync_skill_icons(self) -> None:
+        """把技能图标发布进面板视图目录（views/panel/skill-icons）。
+
+        面板页经 AstrBot Dashboard 同源托管，浏览器相对路径 ``./skill-icons/``
+        只能解析到视图目录下，回环服务上的 StaticFiles 挂载在插件形态下
+        不会被访问到。来源：随仓库发布的完整包优先；实例目录可能是不全的
+        旧缓存，仅在包内缺失时用其补齐。覆盖拷贝以吸收图标包升级。
+        """
+        import shutil
+
+        package_dir = PLUGIN_DIR / "data" / "skills" / "icons"
+        instance_dir = self.data_dir / "instance" / "skills" / "icons"
+        target = PLUGIN_DIR / "views" / "panel" / "skill-icons"
+        if not package_dir.is_dir():
+            logger.warning("FFXIVStaticParse：未找到技能图标包 %s，面板技能图标将缺失",
+                           package_dir)
+            return
+        target.mkdir(parents=True, exist_ok=True)
+        copied = 0
+        for src in sorted(package_dir.glob("*.png")):
+            dst = target / src.name
+            try:
+                if dst.exists() and dst.stat().st_size == src.stat().st_size:
+                    continue
+                shutil.copy2(src, dst)
+                copied += 1
+            except OSError as exc:
+                logger.warning("FFXIVStaticParse：技能图标 %s 发布失败：%s", src.name, exc)
+        # 实例目录里包内没有的文件（极少见）一并带上，保证面板不裂图
+        if instance_dir.is_dir():
+            for src in sorted(instance_dir.glob("*.png")):
+                dst = target / src.name
+                if dst.exists():
+                    continue
+                try:
+                    shutil.copy2(src, dst)
+                    copied += 1
+                except OSError as exc:
+                    logger.warning("FFXIVStaticParse：技能图标 %s 发布失败：%s",
+                                   src.name, exc)
+        logger.info("FFXIVStaticParse：面板技能图标已发布 %d 个到 %s",
+                    copied, target)
 
     # ---------------- 配置开关 ----------------
 

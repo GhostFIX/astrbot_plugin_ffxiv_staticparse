@@ -102,8 +102,28 @@ if STATIC_DIR.exists():
 if RENDER_DIR.exists():
     app.mount("/render", StaticFiles(directory=RENDER_DIR, html=True), name="render")
 
-SKILL_ICON_DIR = settings.data_dir / "skills" / "icons"
-if SKILL_ICON_DIR.exists():
+# 技能图标：实例 data_dir 优先，其次随仓库发布的 data/skills/icons；
+# 取 PNG 数量更多的目录（实例目录可能是旧版 / 部分缓存，此时用完整包兜底）。
+_PACKAGE_ICON_DIR = Path(__file__).resolve().parents[1] / "data" / "skills" / "icons"
+_ICON_CANDIDATES = [settings.data_dir / "skills" / "icons", _PACKAGE_ICON_DIR]
+
+
+def _pick_icon_dir() -> Path | None:
+    best, best_count = None, -1
+    for candidate in _ICON_CANDIDATES:
+        try:
+            if not candidate.is_dir():
+                continue
+            count = sum(1 for _ in candidate.glob("*.png"))
+        except OSError:
+            continue
+        if count > best_count:
+            best, best_count = candidate, count
+    return best
+
+
+SKILL_ICON_DIR = _pick_icon_dir()
+if SKILL_ICON_DIR is not None:
     app.mount("/skill-icons", StaticFiles(directory=SKILL_ICON_DIR), name="skill-icons")
 
 

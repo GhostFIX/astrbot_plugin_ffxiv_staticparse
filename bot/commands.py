@@ -228,10 +228,9 @@ class Commands:
                 if not rows:
                     raise CommandError(f"当前名册中没有在队的 {pos}。")
                 target = rows[0]
-                char = db.get(Character, int(target.character_id)) if target.character_id else None
-                if char:
-                    return f"c:{int(char.id)}"
-                raise CommandError(f"{pos} 的身份无法解析，请改用完整身份写法。")
+                # 身份键 = i:<assignment_id>（与 DPS / 施法分析聚合口径一致，
+                # 职业内置于身份，换职业的数据各自归位）。
+                return f"i:{int(target.id)}"
 
             parts = token.split("@")
             if len(parts) != 4:
@@ -255,7 +254,7 @@ class Commands:
                 row_job = canonical_job(row.job or "") or row.job
                 if wanted_job and row_job != wanted_job:
                     continue
-                return f"c:{int(char.id)}"
+                return f"i:{int(row.id)}"
             raise CommandError(f"名册中找不到身份「{token}」（需与当前名册完全对应）。")
 
     def _default_phase(self, project_id: int) -> int:
