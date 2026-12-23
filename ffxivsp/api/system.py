@@ -58,8 +58,11 @@ def fflogs_status(_: bool = Depends(current_admin), db: Session = Depends(get_db
 def system_logs(limit: int = 200, level: str | None = None, q: str | None = None,
                 _: bool = Depends(current_admin)) -> dict:
     """读取滚动日志（当前文件 + .1 备份），按等级/关键字过滤，新的在后。"""
+    # 0.2.2 看门狗兜底：提醒调度器也死掉时，打开日志弹窗仍能触发重建并留痕。
+    recovered = applog.ensure_file_handler()
     entries = applog.read_entries(limit=limit, level=level, q=q)
-    return {"entries": entries, "path": str(applog.log_file())}
+    return {"entries": entries, "path": str(applog.log_file()),
+            "pipeline_recovered": recovered}
 
 
 class RenderBrowserInstallIn(BaseModel):

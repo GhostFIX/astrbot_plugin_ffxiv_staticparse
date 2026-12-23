@@ -776,7 +776,9 @@ class ScheduleVersionOut(BaseModel):
     id: int
     project_id: int
     label: str
-    starts_on: str
+    # 0.2.0-a 起开始日期允许为空（自最初生效）；出参必须可空，否则任何一条
+    # 空开始日期的版本都会让列表接口在响应校验处 500。
+    starts_on: str | None = None
     ends_on: str | None = None
     rules: list[ScheduleVersionRuleOut] = Field(default_factory=list)
     created_at: int | None = None

@@ -64,6 +64,12 @@ def reminder_text(project_name: str, occ) -> str:
 
 def run_reminder_cycle(plugin) -> None:
     """由插件自己的 APScheduler 周期调用（后台线程）。"""
+    # 0.2.2 看门狗：文件日志 handler 被外部移除时自动重建并留痕（每分钟一次）。
+    try:
+        from ..ffxivsp.services.applog import ensure_file_handler
+        ensure_file_handler()
+    except Exception:  # noqa: BLE001
+        logger.exception("日志看门狗自检失败")
     try:
         due = scan_due_reminders(plugin.store)
     except Exception:  # noqa: BLE001

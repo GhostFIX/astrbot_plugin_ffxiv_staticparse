@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import re
+import time
+from datetime import datetime
 from logging.handlers import RotatingFileHandler
 
 from ..core.config import settings
@@ -164,6 +166,42 @@ def setup_logging() -> None:
 def reconfigure() -> None:
     """设置变更后重建 handler（大小/备份数/等级立即生效）。"""
     setup_logging()
+
+
+# ---------------------------------------------------------------- 0.2.2 看门狗
+# 真机出现过「日志在重启后写过、随后长期零增长」：handler 在运行中被外部移除
+# （AstrBot 与插件自身代码均无 removeHandler，凶手未定位）。看门狗每分钟
+# （提醒扫描）与每次读日志（/system/logs）时检查 root 上的自家 handler，
+# 失踪即重建并留一行带时间窗的 WARNING，事后可对照死亡时间窗定位凶手。
+
+_last_seen_alive_ms: int | None = None
+
+
+def file_handler_alive() -> bool:
+    """root 上仍存在本插件的文件日志 handler。"""
+    return any(getattr(h, _HANDLER_FLAG, False)
+               for h in logging.getLogger().handlers)
+
+
+def ensure_file_handler() -> bool:
+    """看门狗自检：handler 失踪则重建并写留痕行；返回本次是否触发了重建。
+
+    每次确认存活都会刷新 ``_last_seen_alive_ms``，因此留痕行能给出一个
+    「最后存活 ~ 发现失踪」的时间窗（分钟级）。
+    """
+    global _last_seen_alive_ms
+    if file_handler_alive():
+        _last_seen_alive_ms = int(time.time() * 1000)
+        return False
+    setup_logging()
+    lost_at = _last_seen_alive_ms
+    _last_seen_alive_ms = int(time.time() * 1000)
+    stamp = datetime.fromtimestamp(lost_at / 1000).strftime("%Y-%m-%d %H:%M:%S") \
+        if lost_at else "未知"
+    logging.getLogger("ffxivsp.watchdog").warning(
+        "日志文件 handler 曾在 %s 之后被移除（凶手未定位），已自动重建；"
+        "若反复出现请对照该时间窗排查当时的操作", stamp)
+    return True
 
 
 def read_entries(limit: int = 200, level: str | None = None, q: str | None = None) -> list[dict]:

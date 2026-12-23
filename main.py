@@ -108,7 +108,7 @@ async def _read_json_body() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-@register(PLUGIN_NAME, "GhostFIX", "FFXIV 固定队工具：项目 / 名册 / 排班 / FFLogs 进度与 DPS 管理", "0.2.1-a")
+@register(PLUGIN_NAME, "GhostFIX", "FFXIV 固定队工具：项目 / 名册 / 排班 / FFLogs 进度与 DPS 管理", "0.2.2-a")
 class FFXIVStaticParsePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
