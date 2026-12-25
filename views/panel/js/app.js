@@ -577,6 +577,7 @@ function settingsDialog() {
             <input type="checkbox" id="rb-mirror" checked> 使用国内镜像下载
           </label>
           <button type="button" class="btn sm" id="rb-install">下载并安装 Chromium</button>
+          <button type="button" class="btn sm" id="rb-probe">检测启动</button>
         </div>
         <div class="muted sm" id="rb-path" style="margin-top:8px"></div>
         <div class="sm" id="rb-error" style="margin-top:6px;display:none;color:#d05555"></div>
@@ -640,6 +641,7 @@ function settingsDialog() {
     const pathEl = q("#rb-path");
     const errorEl = q("#rb-error");
     const installBtn = q("#rb-install");
+    const probeBtn = q("#rb-probe");
     let s;
     try {
       s = await api.renderBrowserStatus();
@@ -649,11 +651,15 @@ function settingsDialog() {
       return;
     }
     const installing = !!s.installing;
+    const probing = !!s.probe_running;
     if (!s.playwright_importable) {
       stateEl.textContent = "缺少 Playwright 包";
       stateEl.className = "badge warn";
     } else if (installing) {
       stateEl.textContent = "安装中";
+      stateEl.className = "badge warn";
+    } else if (probing) {
+      stateEl.textContent = "启动自检中…";
       stateEl.className = "badge warn";
     } else if (!s.installed) {
       stateEl.textContent = "未安装";
@@ -675,11 +681,15 @@ function settingsDialog() {
       errorEl.style.display = s.error ? "" : "none";
     }
     if (installBtn) {
-      installBtn.disabled = installing || (!!s.installed && !s.error);
+      installBtn.disabled = installing || probing || (!!s.installed && !s.error);
       installBtn.textContent = installing ? "安装中…"
         : ((s.installed && !s.error) ? "已安装" : "下载并安装 Chromium");
     }
-    return installing;
+    if (probeBtn) {
+      probeBtn.disabled = installing || probing;
+      probeBtn.textContent = probing ? "检测中…" : "检测启动";
+    }
+    return installing || probing;
   };
   if (q("#rb-install")) {
     refreshRenderBrowser();
@@ -687,6 +697,18 @@ function settingsDialog() {
       if (!mask.isConnected) { stopRbPoll(); return; }
       await refreshRenderBrowser();
     }, 1500);
+    const probeBtn = q("#rb-probe");
+    if (probeBtn) {
+      probeBtn.onclick = async () => {
+        probeBtn.disabled = true;
+        try {
+          await api.probeRenderBrowser();
+        } catch (e) {
+          toast(e.message, true);
+        }
+        await refreshRenderBrowser();
+      };
+    }
     q("#rb-install").onclick = async () => {
       const btn = q("#rb-install");
       btn.disabled = true;

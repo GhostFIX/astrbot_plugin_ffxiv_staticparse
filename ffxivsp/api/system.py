@@ -76,6 +76,12 @@ def render_browser_status(_: bool = Depends(current_admin)) -> dict:
     return render_browser.status()
 
 
+@router.post("/system/render-browser/probe")
+def render_browser_probe(_: bool = Depends(current_admin)) -> dict:
+    """手动触发一次真实启动自检；并发调用单飞，不与轮询自动重拉叠加。"""
+    return render_browser.probe()
+
+
 @router.post("/system/render-browser/install")
 def render_browser_install(body: RenderBrowserInstallIn,
                            _: bool = Depends(current_admin)) -> dict:

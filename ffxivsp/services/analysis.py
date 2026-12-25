@@ -59,7 +59,7 @@ MECHANISM_RATIO = 0.6
 
 @dataclass
 class PullCasts:
-    """一把战斗一个阶段的 v4 施法数据（含身份映射）。"""
+    """一把战斗一个阶段的施法数据（含身份映射；缓存内 row/abilities 留空）。"""
 
     fight: Fight
     window: "object"  # PhaseWindow
@@ -121,38 +121,144 @@ def range_cutoff_ms(fights: list, range_code: str) -> int | None:
     return latest - days * DAY_MS
 
 
+@dataclass
+class _CacheEntry:
+    revision: tuple
+    cached_at: float
+    pulls: list[PullCasts]
+    size_bytes: int
+
+
+@dataclass
+class _InflightBuild:
+    generation: int
+    event: threading.Event = field(default_factory=threading.Event)
+    result: list[PullCasts] | None = None
+    error: BaseException | None = None
+
+
+_collect_cache: dict = {}            # Ordered by insertion: pop+reinsert on hit => LRU
+_collect_inflight: dict = {}          # (cache_key, revision) -> _InflightBuild
+_collect_cache_lock = threading.Lock()
+_collect_cache_bytes = 0
+_collect_cache_generation = 0
+
+# 内存层只是 SQLite 施法缓存的短时首屏加速副本：数据库入库与持久化完全不受影响。
+# 30s TTL + 每次访问主动清扫过期项 + LRU + 总字节预算；超预算的大集合仍可被
+# 同一波并发请求通过 single-flight 共享，但不长期驻留内存。
+_COLLECT_CACHE_MAX = 4
+_COLLECT_CACHE_TTL = 30.0
+_COLLECT_CACHE_MAX_BYTES = 128 * 1024 * 1024
+
+
+def _estimate_pulls_bytes(pulls: list[PullCasts]) -> int:
+    """O(窗口数×人数) 的保守内存估算，不逐事件遍历。
+
+    按每个日志事件约 180B（list 槽位 + int 对象开销）、每窗口固定 ~12KB 估算，
+    对身份元数据/窗口 ORM 略有放大余量；偏大只会更早淘汰，不会超预算驻留。
+    """
+    total = 0
+    for pull in pulls:
+        events = sum(len(entries) for entries in pull.logs.values())
+        total += 12_288 + events * 180 + len(pull.identities) * 1_536
+    return total
+
+
+def _purge_expired_locked(now: float) -> None:
+    global _collect_cache_bytes
+    stale = [k for k, entry in _collect_cache.items()
+             if now - entry.cached_at >= _COLLECT_CACHE_TTL]
+    for stale_key in stale:
+        entry = _collect_cache.pop(stale_key, None)
+        if entry is not None:
+            _collect_cache_bytes -= entry.size_bytes
+    if _collect_cache_bytes < 0:  # 防御性兜底（外部只经本模块接口访问）
+        _collect_cache_bytes = 0
+
+
+def _store_cache_locked(key: tuple, entry: _CacheEntry) -> None:
+    global _collect_cache_bytes
+    previous = _collect_cache.pop(key, None)
+    if previous is not None:
+        _collect_cache_bytes -= previous.size_bytes
+    while _collect_cache and (
+            len(_collect_cache) >= _COLLECT_CACHE_MAX
+            or _collect_cache_bytes + entry.size_bytes > _COLLECT_CACHE_MAX_BYTES):
+        _old_key, old_entry = next(iter(_collect_cache.items()))
+        _collect_cache.pop(_old_key, None)
+        _collect_cache_bytes -= old_entry.size_bytes
+    _collect_cache[key] = entry
+    _collect_cache_bytes += entry.size_bytes
+
+
+def clear_collect_cache() -> None:
+    """清空进程内分析缓存（插件 terminate 时调用）；不影响数据库内容。
+
+    正在构建的任务仍会把结果返回给当前请求，但凭 generation 失效不会重新写回缓存。
+    """
+    global _collect_cache_bytes, _collect_cache_generation
+    with _collect_cache_lock:
+        _collect_cache.clear()
+        _collect_cache_bytes = 0
+        _collect_cache_generation += 1
+
+
 def collect_pull_casts(db: Session, project_id: int, phase: int | None = None,
                        range_code: str = "all") -> list[PullCasts]:
-    """收集项目缓存里的 v4 施法数据；phase=None 时收集全部阶段（爆发药用）。
+    """收集项目数据库缓存里的 v5 施法数据；phase=None 时收集全部阶段（爆发药用）。
 
-    ``range_code``：all/week/2weeks/30d，先按「最后一场战斗」基准滤把数再计算。
-
-    带进程内缓存：DPS 页一次打开会并发打 gcd/gaps/potions 三个端点，逐个
-    重查库 + 解析 casts_json 是首屏 2-3 秒的主要来源。失效信号 = fights/phase
-    行/报告修订（fpd 的 MAX(fetched_at) 覆盖补缺 Casts 的原位 update）；
-    名册/项目设置等低频变更由 TTL 兜底。PullCasts 只读共享，调用方不得修改。
+    数据源始终是 SQLite ``FightPhaseDps``，不调用 FFLogs。``_collect_cache`` 仅为
+    短时进程内复用：同 key 同 revision 的并发 miss 通过 single-flight 共享一次解析，
+    过期项主动清扫并按 LRU/字节预算淘汰。PullCasts 只读共享，调用方不得修改。
     """
     key = (int(project_id), None if phase is None else int(phase), str(range_code))
     revision = _collect_revision(db, int(project_id))
-    now = time.monotonic()
+    inflight_key = (key, revision)
+
+    while True:
+        now = time.monotonic()
+        with _collect_cache_lock:
+            _purge_expired_locked(now)
+            hit = _collect_cache.get(key)
+            if hit is not None and hit.revision == revision:
+                _collect_cache.pop(key, None)
+                _collect_cache[key] = hit  # LRU touch
+                return hit.pulls
+            inflight = _collect_inflight.get(inflight_key)
+            if inflight is None:
+                inflight = _InflightBuild(generation=_collect_cache_generation)
+                _collect_inflight[inflight_key] = inflight
+                break  # 当前线程成为 builder，释放锁后执行解析
+        # 已有相同 key + revision 的并发构建：等待其完成并共享同一份结果。
+        inflight.event.wait()
+        if inflight.error is not None:
+            raise inflight.error
+        return inflight.result if inflight.result is not None else []
+
+    try:
+        pulls = _collect_pull_casts_impl(db, project_id, phase=phase,
+                                         range_code=range_code)
+        size_bytes = _estimate_pulls_bytes(pulls)
+    except BaseException as exc:
+        with _collect_cache_lock:
+            if _collect_inflight.get(inflight_key) is inflight:
+                _collect_inflight.pop(inflight_key, None)
+            inflight.error = exc
+            inflight.event.set()
+        raise
+
     with _collect_cache_lock:
-        hit = _collect_cache.get(key)
-        if hit is not None and hit[0] == revision \
-                and now - hit[1] < _COLLECT_CACHE_TTL:
-            return hit[2]
-    pulls = _collect_pull_casts_impl(db, project_id, phase=phase,
-                                     range_code=range_code)
-    with _collect_cache_lock:
-        while len(_collect_cache) >= _COLLECT_CACHE_MAX:
-            _collect_cache.pop(next(iter(_collect_cache)))
-        _collect_cache[key] = (revision, now, pulls)
+        now2 = time.monotonic()
+        _purge_expired_locked(now2)
+        if (inflight.generation == _collect_cache_generation
+                and size_bytes <= _COLLECT_CACHE_MAX_BYTES):
+            _store_cache_locked(
+                key, _CacheEntry(revision, now2, pulls, size_bytes))
+        if _collect_inflight.get(inflight_key) is inflight:
+            _collect_inflight.pop(inflight_key, None)
+        inflight.result = pulls
+        inflight.event.set()
     return pulls
-
-
-_collect_cache: dict = {}
-_collect_cache_lock = threading.Lock()
-_COLLECT_CACHE_MAX = 8
-_COLLECT_CACHE_TTL = 120.0
 
 
 def _collect_revision(db: Session, project_id: int) -> tuple:
@@ -233,11 +339,9 @@ def _collect_pull_casts_impl(db: Session, project_id: int,
                 continue
             if int(casts.get("__v") or 0) < CASTS_VERSION or "__log" not in casts:
                 continue  # 旧版缓存靠补缺任务升级，不参与分析
-            logs = {int(a): [list(e) for e in entries]
-                    for a, entries in (casts.get("__log") or {}).items()
-                    if str(a).lstrip("-").isdigit()}
-            abilities = {int(a): items for a, items in casts.items()
-                         if str(a).lstrip("-").isdigit() and isinstance(items, list)}
+            raw_logs = {int(a): [list(e) for e in entries]
+                        for a, entries in (casts.get("__log") or {}).items()
+                        if str(a).lstrip("-").isdigit()}
             try:
                 players = json.loads(row.players_json or "[]")
             except Exception:  # noqa: BLE001
@@ -291,9 +395,17 @@ def _collect_pull_casts_impl(db: Session, project_id: int,
                 from .bosses import extra_downtime
                 down_value = list(casts.get("__down") or []) \
                     + extra_downtime(int(fight.encounter_id or 0) or 0)
+            # 仅保留名册身份用到的 actor 事件流：非名册外援日志在分析中一律被跳过，
+            # 不随缓存驻留。row/abilities 不再保留（下游不读，且 row 含整段原始 JSON）。
+            keep_actor_ids = {
+                int(meta["actor_id"]) for meta in identities.values()
+                if meta.get("actor_id") is not None
+            }
+            logs = {aid: entries for aid, entries in raw_logs.items()
+                    if aid in keep_actor_ids}
             out.append(PullCasts(
-                fight=fight, window=window, row=row, level=level,
-                identities=identities, logs=logs, abilities=abilities,
+                fight=fight, window=window, row=None, level=level,
+                identities=identities, logs=logs, abilities={},
                 down=down_value,
                 uta=(casts["__uta"] if "__uta" in casts else None)))
     return out

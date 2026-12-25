@@ -871,6 +871,7 @@ def build_calendar(db: Session, project_id: int, start_iso: str, end_iso: str,
     # 临时加练（无对应计划）需要显示实际参战的固定队成员身份/角色。
     member_rows = db.execute(
         select(Fight.session_id, FightParticipant.character_id)
+        .join(FightParticipant, FightParticipant.fight_id == Fight.id)
         .where(Fight.session_id.in_(ids or [0]),
                FightParticipant.character_id.is_not(None),
                FightParticipant.is_guest == 0,

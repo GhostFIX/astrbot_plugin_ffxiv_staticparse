@@ -335,6 +335,7 @@ export const api = {
 
   fflogsStatus: () => request("/system/fflogs-status"),
   renderBrowserStatus: () => request("/system/render-browser"),
+  probeRenderBrowser: () => request("/system/render-browser/probe", { method: "POST", body: {} }),
   installRenderBrowser: (mirror) => request("/system/render-browser/install", {
     method: "POST", body: { mirror: !!mirror },
   }),

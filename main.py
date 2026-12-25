@@ -108,7 +108,7 @@ async def _read_json_body() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-@register(PLUGIN_NAME, "GhostFIX", "FFXIV 固定队工具：项目 / 名册 / 排班 / FFLogs 进度与 DPS 管理", "0.2.2-a")
+@register(PLUGIN_NAME, "GhostFIX", "FFXIV 固定队工具：项目 / 名册 / 排班 / FFLogs 进度与 DPS 管理", "0.2.3-a")
 class FFXIVStaticParsePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -141,9 +141,11 @@ class FFXIVStaticParsePlugin(Star):
         self._sync_skill_icons()
 
         self._server_thread: threading.Thread | None = None
+        self._uvicorn_server = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._scheduler = None
         self._httpx = None
+        self._closed = False
 
         # 先注入配置再导入 ffxivsp（数据库引擎在 import 时按 data_dir 创建）
         from .ffxivsp.core import config as core_config
@@ -216,6 +218,10 @@ class FFXIVStaticParsePlugin(Star):
     async def initialize(self) -> None:
         import httpx
 
+        from .bot import render as render_service
+
+        self._closed = False
+        render_service.reopen()
         self._loop = asyncio.get_running_loop()
         self._httpx = httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0))
         self._start_server()
@@ -227,17 +233,32 @@ class FFXIVStaticParsePlugin(Star):
 
         from .ffxivsp.main import app
 
+        # 防止同一 app 实例被重复 initialize 时累积绑定旧插件实例的路由。
+        plugin_route_paths = {
+            "/api/v1/projects/{project_id}/bindings",
+            "/api/v1/projects/{project_id}/reminder-test",
+        }
+        app.router.routes[:] = [
+            route for route in app.router.routes
+            if getattr(route, "path", None) not in plugin_route_paths
+        ]
         # 群绑定列表（插件 Store 私有数据）：挂在内部 API 上，面板经隧道读取。
         app.add_api_route("/api/v1/projects/{project_id}/bindings",
                           self._project_bindings, methods=["GET"])
         app.add_api_route("/api/v1/projects/{project_id}/reminder-test",
                           self._reminder_test, methods=["POST"])
 
-        config = uvicorn.Config(app, host="127.0.0.1", port=self.port, log_level="warning")
+        config = uvicorn.Config(app, host="127.0.0.1", port=self.port, log_level="warning",
+                                timeout_graceful_shutdown=10)
         server = uvicorn.Server(config)
 
         def _run() -> None:
-            asyncio.run(server.serve())
+            try:
+                asyncio.run(server.serve())
+            except SystemExit as exc:
+                logger.error("FFXIVStaticParse 内嵌服务进程退出（端口可能被占用）：%s", exc)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("FFXIVStaticParse 内嵌服务线程异常退出：%s", exc)
 
         self._server_thread = threading.Thread(target=_run, daemon=True,
                                                name="ffxivsp-uvicorn")
@@ -254,32 +275,63 @@ class FFXIVStaticParsePlugin(Star):
         self._scheduler.start()
 
     async def terminate(self) -> None:
+        """按依赖顺序关停：先拒新请求→停截图 worker→停内嵌服务→释放连接池与缓存。"""
+        if self._closed:
+            return
+        self._closed = True
+
         try:
             if self._scheduler:
                 self._scheduler.shutdown(wait=False)
         except Exception:  # noqa: BLE001
             pass
+        self._scheduler = None
+
+        try:
+            from .ffxivsp.services import analysis
+            analysis.clear_collect_cache()
+        except Exception:  # noqa: BLE001
+            pass
+
+        from .bot import render as render_service
+        try:
+            # 浏览器 close/stop 均在 render 的专用 worker 线程执行；放后台等待不卡主循环。
+            await render_service.shutdown_async(timeout=15.0)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("FFXIVStaticParse：停止截图服务时出现异常：%s", exc)
+
+        try:
+            server = self._uvicorn_server
+            if server:
+                server.should_exit = True
+            thread = self._server_thread
+            if thread and thread.is_alive():
+                await asyncio.to_thread(thread.join, 10.0)
+                if thread.is_alive():
+                    logger.warning("FFXIVStaticParse：内嵌服务线程未在 10s 内完全退出")
+        except Exception:  # noqa: BLE001
+            pass
+        self._uvicorn_server = None
+
         try:
             if self._httpx:
                 await self._httpx.aclose()
         except Exception:  # noqa: BLE001
             pass
+        self._httpx = None
+
         try:
-            server = getattr(self, "_uvicorn_server", None)
-            if server:
-                server.should_exit = True
+            from .ffxivsp.core.db import engine
+            await asyncio.to_thread(engine.dispose)
         except Exception:  # noqa: BLE001
             pass
-        from .bot import render as render_service
-
-        render_service.shutdown()
         logger.info("FFXIVStaticParse 内嵌实例已停止")
 
     # ---------------- 主动消息 ----------------
 
     def submit_message(self, umo: str, text: str, at_all: bool = False) -> None:
         """从后台线程向会话投递消息；@all 为尽力而为，失败自动降级纯文本。"""
-        if not umo or not self._loop:
+        if self._closed or not umo or not self._loop:
             return
 
         async def _send(with_at: bool) -> None:
@@ -352,6 +404,8 @@ class FFXIVStaticParsePlugin(Star):
         规避桥对顶层 ``data`` 字段的自动解包规则；错误消息带 ``[状态码]``
         前缀，前端适配层据此还原 err.status。
         """
+        if self._closed or self._httpx is None:
+            return _json_err("[503] 插件正在停用，请稍后重试", 503)
         payload = await _read_json_body()
         method = str(payload.get("method") or "GET").upper()
         path = str(payload.get("path") or "")

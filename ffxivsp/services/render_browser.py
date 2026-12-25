@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import glob
+import logging
 import os
 import re
 import subprocess
@@ -46,14 +47,17 @@ _state: dict = {
     "line": "",            # 安装器最近一行输出（展示用）
     "error": None,         # 最近一次安装/自检失败原因
     "checked_at": 0.0,     # 最近一次自检时间戳
+    "probe_running": False, # 显式启动自检进行中（轮询 status 绝不自动触发）
 }
 _lock = threading.Lock()
+# 真实 Chromium 自检的全局互斥：手动 probe 与安装后验证共用，防重叠拉起。
+_probe_exec_lock = threading.Lock()
 
 _MISSING_LIB_RE = re.compile(
     r"error while loading shared libraries|cannot open shared object file|Library not loaded",
     re.IGNORECASE)
 _PERCENT_RE = re.compile(r"(\d{1,3})\s*%")
-_CHECK_TTL_SECONDS = 300  # 自检结果缓存：成功后在时长内不重复拉起浏览器
+
 
 
 def _browsers_root() -> Path:
@@ -74,8 +78,36 @@ def find_browser() -> tuple[bool, str]:
     return False, ""
 
 
+logger = logging.getLogger(__name__)
+_MIN_LAUNCH_MEM_AVAILABLE_MB = 320.0
+
+
+def _available_memory_mb() -> float | None:
+    try:
+        with open("/proc/meminfo", "r", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return float(line.split()[1]) / 1024.0
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 def launch_check() -> str | None:
-    """实际拉起一次 headless Chromium 验证可用；返回 None 或首行错误。"""
+    """实际拉起一次 headless Chromium 验证可用；返回 None 或首行错误。
+
+    仅在显式 probe 或安装后验证调用；启动前检查 Linux MemAvailable 水位。
+    """
+    avail = _available_memory_mb()
+    if avail is not None and avail < _MIN_LAUNCH_MEM_AVAILABLE_MB:
+        msg = (f"当前系统可用内存仅 {avail:.0f}MB（低于安全启动阈值 "
+               f"{_MIN_LAUNCH_MEM_AVAILABLE_MB:.0f}MB），已跳过 Chromium 启动自检")
+        logger.warning("FFXIVStaticParse：%s", msg)
+        return msg
+
+    t0 = time.monotonic()
+    avail_label = f"{avail:.0f}MB" if avail is not None else "unknown"
+    logger.info("FFXIVStaticParse：开始 Chromium 启动自检 MemAvailable=%s", avail_label)
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -87,9 +119,16 @@ def launch_check() -> str | None:
             browser.close()
         finally:
             pw.stop()
+        after_avail = _available_memory_mb()
+        after_label = f"{after_avail:.0f}MB" if after_avail is not None else "unknown"
+        logger.info("FFXIVStaticParse：Chromium 启动自检通过，耗时 %dms MemAvailable=%s",
+                    int((time.monotonic() - t0) * 1000), after_label)
         return None
     except Exception as exc:  # noqa: BLE001
-        return (str(exc) or repr(exc)).splitlines()[0].strip() or "Chromium 启动失败"
+        err = (str(exc) or repr(exc)).splitlines()[0].strip() or "Chromium 启动失败"
+        logger.warning("FFXIVStaticParse：Chromium 启动自检失败，耗时 %dms 原因=%s",
+                       int((time.monotonic() - t0) * 1000), err)
+        return err
 
 
 def _playwright_importable() -> bool:
@@ -101,41 +140,69 @@ def _playwright_importable() -> bool:
 
 
 def status() -> dict:
+    """只读状态快照（供 1.5s 前端轮询调用）：绝不在这里拉起 Chromium。
+
+    真实启动验证只发生在：① 用户显式点击「检测启动」的 probe()；② 安装完成后
+    的一次性验证。已安装判断优先看本地二进制文件是否存在，找不到时再参考最近
+    一次真实启动成功结果。
+    """
+    found, path = find_browser()
     with _lock:
         snapshot = dict(_state)
-    found, path = find_browser()
     error = snapshot["error"]
     checked_at = snapshot["checked_at"]
+    pw_importable = _playwright_importable()
 
-    # 不在安装中时按节流做真实启动自检（拉起浏览器有开销，不能随轮询重复）。
-    need_check = (
-        not snapshot["installing"]
-        and _playwright_importable()
-        and (checked_at == 0.0 or time.time() - checked_at > _CHECK_TTL_SECONDS)
-    )
-    if need_check:
-        error = launch_check()
-        with _lock:
-            _state["error"] = error
-            _state["checked_at"] = time.time()
-        checked_at = _state["checked_at"]
-
-    # 已安装判定：找到可执行文件，或路径没匹配上但真实启动成功。
-    launch_ok = _playwright_importable() and error is None and checked_at != 0.0
-    installed = found or launch_ok
+    # 已安装判定：找到可执行文件，或路径没匹配上但最近一次真实启动成功。
+    launch_ok = pw_importable and error is None and checked_at != 0.0
+    installed = bool(found or launch_ok)
     if not found and installed:
         path = ""
     return {
         "installed": installed,
         "path": path,
         "browsers_root": str(_browsers_root()),
-        "playwright_importable": _playwright_importable(),
+        "playwright_importable": pw_importable,
         "installing": snapshot["installing"],
         "percent": snapshot["percent"],
         "line": snapshot["line"],
         "error": error,
         "checked_at": checked_at,
+        "probe_running": bool(snapshot.get("probe_running")),
     }
+
+
+def _verified_launch_check() -> str | None:
+    with _probe_exec_lock:
+        return launch_check()
+
+
+def probe() -> dict:
+    """显式执行一次 Chromium 启动自检；已在自检中时立即返回当前状态（单飞）。"""
+    with _lock:
+        already = bool(_state.get("probe_running"))
+        if not already:
+            _state["probe_running"] = True
+    if already:
+        result = status()
+        result["probe_started"] = False
+        return result
+
+    try:
+        try:
+            error = _verified_launch_check()
+        except Exception as exc:  # noqa: BLE001 - 保底转成状态文案
+            error = (str(exc) or repr(exc)).splitlines()[0].strip() or "Chromium 启动失败"
+        with _lock:
+            _state["error"] = error
+            _state["checked_at"] = time.time()
+    finally:
+        with _lock:
+            _state["probe_running"] = False
+
+    result = status()
+    result["probe_started"] = True
+    return result
 
 
 def start_install(mirror: bool) -> dict:
@@ -186,7 +253,7 @@ def _install_worker(mirror: bool) -> None:
     if error is None:
         with _lock:
             _state["line"] = "下载完成，验证中…"
-        error = launch_check()
+        error = _verified_launch_check()
         if error and _MISSING_LIB_RE.search(error):
             # 精简容器缺系统库：自动补装（apt，需要 root；失败则给出手动命令）。
             with _lock:
@@ -195,7 +262,7 @@ def _install_worker(mirror: bool) -> None:
                 [sys.executable, "-m", "playwright", "install", "--with-deps", "chromium"],
                 env)
             if error is None:
-                error = launch_check()
+                error = _verified_launch_check()
     if error and _MISSING_LIB_RE.search(error):
         error += "（可手动执行：playwright install --with-deps chromium，需要 root）"
     with _lock:
